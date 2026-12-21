@@ -1,0 +1,459 @@
+[
+  {
+    "event": "fm:sources-dropped",
+    "payload": {
+      "apiVersion": 1,
+      "data": {
+        "sources": [
+          {
+            "sourceId": "src-1",
+            "name": "调研笔记",
+            "kind": "directory",
+            "displayPath": "D:\\收件箱\\调研笔记",
+            "expiresAt": "2026-12-21T11:10:00Z"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "command": "change_preview",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-01",
+        "data": {
+          "sessionId": "s1",
+          "change": {
+            "op": "import",
+            "parentId": "d1",
+            "sourceId": "src-1",
+            "indexMode": "full",
+            "conflict": "fail"
+          }
+        }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1,
+      "requestId": "req-01",
+      "data": {
+        "revision": 10,
+        "planId": "plan-1",
+        "expiresAt": "2026-12-21T11:02:00Z",
+        "op": "import",
+        "from": "D:\\收件箱\\调研笔记",
+        "to": "核心代码/调研笔记",
+        "companionFrom": null,
+        "companionTo": null,
+        "affectedDescendants": null,
+        "unindexedCount": null,
+        "warnings": []
+      }
+    }
+  },
+  {
+    "command": "change_commit",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-02",
+        "data": {
+          "sessionId": "s1",
+          "planId": "plan-1"
+        }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1,
+      "requestId": "req-02",
+      "data": {
+        "sessionId": "s1",
+        "jobId": "j1"
+      }
+    }
+  },
+  {
+    "event": "fm:job-changed",
+    "payload": {
+      "apiVersion": 1,
+      "data": {
+        "sessionId": "s1",
+        "jobId": "j1",
+        "op": "import",
+        "seq": 1,
+        "processed": 2,
+        "total": null,
+        "bytesCopied": "512",
+        "state": "running"
+      }
+    }
+  },
+  {
+    "event": "fm:job-changed",
+    "payload": {
+      "apiVersion": 1,
+      "data": {
+        "sessionId": "s1",
+        "jobId": "j1",
+        "op": "import",
+        "seq": 3,
+        "processed": 3,
+        "total": 3,
+        "bytesCopied": "960",
+        "state": "succeeded",
+        "revision": 11,
+        "resultNodeId": "d2"
+      }
+    }
+  },
+  {
+    "event": "fm:tree-changed",
+    "payload": {
+      "apiVersion": 1,
+      "data": {
+        "sessionId": "s1",
+        "revision": 11,
+        "origin": "user",
+        "changedIds": [
+          "d2"
+        ],
+        "parentIds": [
+          "d1"
+        ],
+        "removedIds": [],
+        "reset": false
+      }
+    }
+  },
+  {
+    "command": "job_get",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-03",
+        "data": {
+          "sessionId": "s1",
+          "jobId": "j1"
+        }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1,
+      "requestId": "req-03",
+      "data": {
+        "sessionId": "s1",
+        "jobId": "j1",
+        "op": "import",
+        "seq": 3,
+        "processed": 3,
+        "total": 3,
+        "bytesCopied": "960",
+        "state": "succeeded",
+        "revision": 11,
+        "resultNodeId": "d2"
+      }
+    }
+  },
+  {
+    "command": "nodes_children",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-04",
+        "data": {
+          "sessionId": "s1",
+          "nodeId": "d1",
+          "cursor": null,
+          "limit": 100
+        }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1,
+      "requestId": "req-04",
+      "data": {
+        "revision": 11,
+        "items": [
+          {
+            "nodeId": "l1",
+            "parentId": "d1",
+            "kind": "url",
+            "title": "论文来源",
+            "titleMode": "custom",
+            "name": "参考资料.url",
+            "container": "摘录",
+            "version": 2,
+            "state": "ok",
+            "collapsed": true,
+            "childCount": 1,
+            "indexMode": "full",
+            "scan": "complete"
+          },
+          {
+            "nodeId": "d2",
+            "parentId": "d1",
+            "kind": "directory",
+            "title": "调研笔记",
+            "titleMode": "auto",
+            "name": "调研笔记",
+            "container": null,
+            "version": 1,
+            "state": "ok",
+            "collapsed": true,
+            "childCount": 2,
+            "indexMode": "full",
+            "scan": "complete"
+          }
+        ],
+        "nextCursor": null
+      }
+    }
+  },
+  {
+    "event": "fm:sources-dropped",
+    "payload": {
+      "apiVersion": 1,
+      "data": {
+        "sources": [
+          {
+            "sourceId": "src-2",
+            "name": "正在使用的软件",
+            "kind": "directory",
+            "displayPath": "D:\\工具\\正在使用的软件",
+            "expiresAt": "2026-12-21T11:10:00Z"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "command": "change_preview",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-05",
+        "data": {
+          "sessionId": "s1",
+          "change": {
+            "op": "import",
+            "parentId": "d1",
+            "sourceId": "src-2",
+            "indexMode": "full",
+            "conflict": "fail"
+          }
+        }
+      }
+    },
+    "reject": {
+      "apiVersion": 1,
+      "requestId": "req-05",
+      "error": {
+        "code": "RUNNING_APP",
+        "message": "目录内的工具正在运行，请关闭后重新导入。",
+        "retryable": true,
+        "details": {
+          "processNames": [
+            "Editor.exe"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "event": "fm:tree-changed",
+    "payload": {
+      "apiVersion": 1,
+      "data": {
+        "sessionId": "s1",
+        "revision": 12,
+        "origin": "external",
+        "changedIds": [
+          "l1"
+        ],
+        "parentIds": [
+          "d1"
+        ],
+        "removedIds": [],
+        "reset": false
+      }
+    }
+  },
+  {
+    "command": "node_get",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-06",
+        "data": {
+          "sessionId": "s1",
+          "nodeId": "l1"
+        }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1,
+      "requestId": "req-06",
+      "data": {
+        "revision": 12,
+        "node": {
+          "nodeId": "l1",
+          "parentId": "d1",
+          "kind": "url",
+          "title": "论文来源",
+          "titleMode": "custom",
+          "name": "文献.url",
+          "container": "摘录",
+          "version": 3,
+          "state": "ok",
+          "collapsed": true,
+          "childCount": 1,
+          "indexMode": "full",
+          "scan": "complete"
+        },
+        "ancestors": [
+          "root",
+          "d1"
+        ]
+      }
+    }
+  },
+  {
+    "command": "content_read",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-07",
+        "data": {
+          "sessionId": "s1",
+          "nodeId": "t1"
+        }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1,
+      "requestId": "req-07",
+      "data": {
+        "content": {
+          "kind": "text",
+          "text": "第一章"
+        },
+        "contentVersion": "cv1"
+      }
+    }
+  },
+  {
+    "command": "content_write",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-08",
+        "data": {
+          "sessionId": "s1",
+          "nodeId": "t1",
+          "expectedVersion": 1,
+          "contentVersion": "cv1",
+          "content": {
+            "kind": "text",
+            "text": "第一章（修订）"
+          }
+        }
+      }
+    },
+    "reject": {
+      "apiVersion": 1,
+      "requestId": "req-08",
+      "error": {
+        "code": "CONTENT_CHANGED",
+        "message": "磁盘上的内容已经改变。已保留当前草稿。",
+        "retryable": false,
+        "details": {
+          "nodeId": "t1"
+        }
+      }
+    }
+  },
+  {
+    "command": "change_preview",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-09",
+        "data": {
+          "sessionId": "s1",
+          "change": {
+            "op": "move",
+            "nodeId": "l1",
+            "parentId": "t1",
+            "beforeId": null,
+            "conflict": "fail"
+          }
+        }
+      }
+    },
+    "reject": {
+      "apiVersion": 1,
+      "requestId": "req-09",
+      "error": {
+        "code": "CYCLE",
+        "message": "无法将节点移动到自己的后代。",
+        "retryable": false
+      }
+    }
+  },
+  {
+    "command": "change_preview",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-10",
+        "data": {
+          "sessionId": "s1",
+          "change": {
+            "op": "trash",
+            "nodeId": "d2"
+          }
+        }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1,
+      "requestId": "req-10",
+      "data": {
+        "revision": 12,
+        "planId": "plan-2",
+        "expiresAt": "2026-12-21T11:03:00Z",
+        "op": "trash",
+        "from": "核心代码/调研笔记",
+        "to": null,
+        "companionFrom": null,
+        "companionTo": null,
+        "affectedDescendants": 2,
+        "unindexedCount": 0,
+        "warnings": []
+      }
+    }
+  },
+  {
+    "command": "change_commit",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-11",
+        "data": {
+          "sessionId": "s1",
+          "planId": "plan-2"
+        }
+      }
+    },
+    "reject": {
+      "apiVersion": 1,
+      "requestId": "req-11",
+      "error": {
+        "code": "STALE_PLAN",
+        "message": "目录新增了文件，请重新核对清单。",
+        "retryable": true
+      }
+    }
+  }
+]

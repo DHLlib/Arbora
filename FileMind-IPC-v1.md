@@ -1,0 +1,169 @@
+# FileMind 前后端接口契约 v1
+
+本契约定义离线 Windows 客户端内部的 Vue ↔ Rust 通信。所有调用经 Tauri 2 IPC，无 HTTP 服务、端口或远程账号。接口版本为 1。配套 [技术设计](FileMind-Design.md)、[类型定义](contracts/v1/ipc.ts)、[可复用报文](contracts/v1/examples.json) 和 [SQLite 结构](contracts/v1/index.sql)。
+
+**约定优先级。** `ipc.ts` 定义命令名、字段、枚举、必填项与可空性，本文规定语义、授权、时序与错误。修改任何一侧时同时更新另一侧和测试向量。示例中的短 ID 仅用于说明，调用者应将所有 ID 作为不透明字符串。
+
+## 1. 传输与身份
+
+Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。Rust 命令接收单一 `request` 参数，返回 `Result<Success<T>, Failure>`。成功进入 Promise 的 resolve，业务失败进入 reject。两者都回显版本和请求 ID，禁止用空值或成功消息表达失败。无法反序列化、窗口被拒或进程退出导致的非结构化异常属于传输失败，客户端显示“结果未确认”，先查询状态，不能重新发起一次新写入。参考 [Tauri 命令参数与返回错误](https://v2.tauri.app/develop/calling-rust/)。
+
+```json
+{
+  "request": {
+    "apiVersion": 1,
+    "requestId": "req-01",
+    "data": { "sessionId": "s1", "nodeId": "d1", "cursor": null, "limit": 100 }
+  }
+}
+```
+
+这是 `nodes_children` 的参数。成功返回的 `data` 包含该页的 `revision`、`items` 和 `nextCursor`。同样的调用若会话失效，reject 内容如下。
+
+```json
+{
+  "apiVersion": 1,
+  "requestId": "req-01",
+  "error": { "code": "SESSION_CLOSED", "message": "项目已关闭，请重新打开。", "retryable": false }
+}
+```
+
+| 约定 | 双方行为 |
+| --- | --- |
+| 命名 | 命令用 snake_case，JSON 字段用 camelCase，事件用 `fm:` 前缀。Rust 枚举使用显式序列化名并按 `op`、`kind`、`state` 等标签解码 |
+| 类型 | ID 和游标非空。时间为 UTC RFC 3339。版本与计数为 0 至 2⁵³−1 的安全整数。文件字节数用无符号十进制字符串。`null` 为明确的空值，只有标记 `?` 的字段可以省略 |
+| 版本 | 未知请求字段、非法枚举、空白标题或错误格式拒绝。客户端忽略新增的可选响应字段。删除、改义、改变必填性或扩展封闭枚举须升级接口版本。索引格式版本单独管理 |
+| 请求去重 | 每次逻辑调用分配唯一 `requestId`。同窗口实例、同 ID 和相同命令及参数的重试，加入在途调用或返回原结果。不同内容返回 `REQUEST_REUSED`。写操作结果保留至会话结束，打开、关闭、外观写入的回执保留至窗口结束。重启后先查现状及未完成任务 |
+| 授权 | Rust 从调用上下文获取窗口身份。首版仅本地主窗口可调用下表命令，按窗口配置 [Tauri 权限清单](https://v2.tauri.app/security/capabilities/)，后端再校验会话与对象归属。前端传来的显示路径不能授予文件访问权 |
+| 版本冲突 | `revision` 覆盖项目的可见节点和问题清单。`version` 只针对单一节点或外观配置。`contentVersion` 由后端核对文件身份与实际内容产生。不同范围的版本不能替换使用 |
+
+### 分页及快照
+
+`PageQuery` 首次传 `cursor: null`，`limit` 为 1–500，建议 100。`nextCursor: null` 表示当前快照已读完。游标绑定会话、命令、父节点或查询条件、页大小与结果修订号。范围无效或结果已变化返回 `CURSOR_STALE`，丢弃旧页并从首项重读。禁止用偏移量推断下一页。子项排序按 `(sort_key,id)`，搜索按归一化标题再按 ID，问题按 ID，未收录项按相对路径。
+
+`childCount: null` 表示尚未确定，`0` 表示已核实为空。`scan` 表示子项的扫描状态。`entryOnly` 返回 `excluded`，不会假装目录为空。文件未分配容器且未发生缺失时可返回 `complete` 和 0。`state` 为 `missing`、`inaccessible` 或 `conflict` 时只允许安全读取、核对和适用的修复操作。
+
+## 2. 命令清单
+
+表中简写与 [Commands](contracts/v1/ipc.ts) 同名。`Session` 只含 `sessionId`，`Target` 在其上增加 `nodeId`，`Versioned` 再增加 `expectedVersion`。`NodeResult` 为 `{ revision, node }`。每条命令的输入输出均置于前述信封内。
+
+### 项目生命周期
+
+| 命令 | data 入参 | data 成功值 | 行为 |
+| --- | --- | --- | --- |
+| `sources_pick` | `kind, multiple` | `{ sources }` | 打开原生选择器。用户取消返回空数组。一次最多 100 个顶层项 |
+| `project_preview` | `sourceId` | `ProjectPreview` | 只读探测目录、索引头、备份及根级样本，返回允许的打开方式 |
+| `project_open` | `previewId, mode` | `Project` | 只接受预览提供的模式，复核根和索引后打开。首层就绪即可返回，后台扫描 ID 放入 `activeJobIds` |
+| `project_state` | `Session` | `Project` | 获取当前根节点、修订号、只读状态、运行任务和问题数 |
+| `project_close` | `Session` | `{ closed: true }` | 前端先处理未保存草稿。活动写入未完成返回 `INDEX_BUSY`，可取消任务后等待终态再关闭 |
+
+原生选择器和拖放事件签发 `Source`。`sourceId` 绑定窗口、对象身份和原始路径，默认 10 分钟有效，`expiresAt` 为准。`previewId` 与 `planId` 默认 2 分钟有效，过期重新预览。已接收任务可保留本次来源访问范围直至终态。来源失效后重新选择。原生路径永不作为前端任意读写参数。
+
+| 预览 status | 可返回的 choices | 确认语义 |
+| --- | --- | --- |
+| `new` | `bind` | 无项目标志。预览后确认按现有布局建树 |
+| `ready` | `open, readOnly` | 存在可识别索引。写锁冲突时可以只读打开 |
+| `missing, damaged` | `restoreBackup, rebuild, readOnly` 的可行子集 | 仅有有效备份才显示恢复。重建前展示损失说明，保留原件。只读时可使用内存中的目录预览 |
+| `newer` | `readOnly` 或空数组 | 不支持的高版本不能写入，不能解析时不开放会话 |
+| `foreign` | 空数组 | 用户的同名文件或其他不兼容格式占用内部名称，保留原件 |
+
+没有任何项目痕迹时不能区分首次使用与索引完全丢失。`bind` 同样告知无法推断旧容器关系。只读会话不修改磁盘、索引、折叠状态或执行修复，允许在内存中临时展开。
+
+### 节点与内容
+
+| 命令 | data 入参 | data 成功值 | 行为 |
+| --- | --- | --- | --- |
+| `nodes_children` | `Target + PageQuery` | `Page<NodeView>` | 只读直接子项。未扫描的 lazy 目录首次请求触发后台扫描，返回当前页与节点状态变化通知 |
+| `nodes_search` | `Session + PageQuery + query` | `Page<NodeView> + partial` | 只搜已索引的标题和文件名，大小写不敏感。存在未索引范围时 `partial=true` |
+| `node_get` | `Target` | `NodeResult + ancestors` | 祖先 ID 从根到直接父节点。根的祖先为空。用于定位搜索结果 |
+| `node_title` | `Versioned + Title` | `NodeResult` | `custom` 必填标题，`auto` 清空自定义标题。两种方式都不重命名磁盘对象 |
+| `node_collapse` | `Versioned + collapsed` | `NodeResult` | 设置明确值，禁止以 toggle 作为协议语义 |
+| `node_open` | `Target + action` | `{ launched: true }` | `open` 交系统打开，`reveal` 定位。成功只表示请求已提交系统。脚本、可执行项等禁止从 open 启动 |
+| `content_read` | `Target` | `DocumentValue` | 返回文本或解析后的网址和内容版本 |
+| `content_write` | `Versioned + contentVersion, content` | `NodeResult + DocumentValue` | 同时核对两种版本和内容类型，保存并返回新快照。冲突时保留编辑草稿 |
+| `image_preview` | `Target + maxEdge` | `{ mime, base64 }` | 按需生成 PNG 预览。最长边 32–2048 像素，解码或输出超限返回 `UNSUPPORTED_CONTENT` |
+
+首版编辑器支持 UTF-8 文本，保存保留原 BOM 与换行约定。文本上限 2 MiB，超限提供外部打开。网址限完整 HTTP(S)，上限 8192 个 UTF-8 字节，不直接执行 `.url` 中的附加指令。图片返回纯 Base64，无 Data URL 前缀，压缩后 PNG 上限 2 MiB。预览不覆盖原图。
+
+### 变更、核对与外观
+
+| 命令 | data 入参 | data 成功值 | 行为 |
+| --- | --- | --- | --- |
+| `change_preview` | `Session + change` | `Plan` | 生成有时限的只读计划，含原位置、目标、伴生目录、后代数及警告。预览不得创建目标 |
+| `change_unindexed` | `Session + PageQuery + planId` | `Page<string>` | 分页列出影响范围内未收录的相对路径，供删除确认 |
+| `change_commit` | `Session + planId` | `JobRef` | 确认并排队，只返回任务标识。重复提交同一已接受计划返回同一任务，禁止重复执行 |
+| `job_get` | `JobRef` | `Job` | 查最新快照与终态。重开后可用同项目的新会话查询已知任务 ID |
+| `job_cancel` | `JobRef` | `Job` | 返回取消请求后的状态。不可取消阶段返回 `TOO_LATE`，已终态则返回原终态 |
+| `sync_scan` | `Target` | `JobRef` | 扫描当前分支，根表示全项目。按索引模式核对，同范围在途请求合并 |
+| `issues_list` | `Session + PageQuery` | `Page<Issue>` | 返回缺失、歧义、不可访问和未完成操作。成功核对或重新关联后清除对应问题 |
+| `appearance_get` | `{}` | `Appearance` | 读取本机应用设置，与项目关闭无关 |
+| `appearance_set` | `expectedVersion, theme, backgroundOpacity` | `Appearance` | 主题取 system、light、dark、forest。背景不透明度为 0–1，默认 1，不改变文字不透明度 |
+
+## 3. 变更意图与提交规则
+
+| change.op | 必填字段（不含 op） | 预检及完成效果 |
+| --- | --- | --- |
+| `create` | `parentId, draft, conflict` | 新建目录、文本、Word、Excel、PPT 或网址。网址额外必填 `url`，扩展名按类型生成。图片走 import |
+| `import` | `parentId, sourceId, indexMode, conflict` | 每次一个顶层项，只复制。文件传 full。目录默认 full，其他模式只影响索引深度。运行中应用目录直接拒绝 |
+| `rename` | `nodeId, newName, title, conflict` | `newName` 是含原扩展名的单段名称。`title` 为 Title 对象，控制导图标题。根禁止 |
+| `move` | `nodeId, parentId, beforeId, conflict` | 在目标父节点下插到锚点之前，null 表示末尾。锚点必须是目标直接子项且不能指向自身。禁止移动根或形成环 |
+| `trash` | `nodeId` | 仅回收，禁止根。计划必须含实际后代数和未收录数量。用户核对完整清单后才允许确认 |
+| `attach` | `nodeId, directoryId` | 将同级普通目录转为文件或网址的伴生目录，原目录节点退出树，子项 ID 保持不变 |
+| `relink` | `nodeId, part, sourceId` | 为缺失或冲突对象指定已确认目标。限制在当前项目、同一物理父目录、类型兼容且未被占用，禁止跨项目写入 |
+| `indexMode` | `nodeId, mode` | 只作用于非根目录。已有子项时禁止切为 entryOnly。切到 full 后补齐扫描，不删除真实资料 |
+
+`conflict=fail` 遇同名返回 `NAME_CONFLICT` 与建议名。用户选择保留两者后，以 `keepBoth` 和新请求重新预览，最终名称以 `Plan.to` 为准。用户取消预览则不提交。对于无目标或无伴生目录，相关路径为 null。数量未知时使用 null，不允许删除计划带未知数量进入提交。
+
+计划由后端保存来源、目标、读到的节点版本、同名占用和必要的磁盘身份。`Plan.revision` 用于定位预览时刻。无关分支改变无需让计划失效。提交前及排队执行前重查涉及的对象，相关变化返回 `STALE_PLAN` 或明确的占用错误。删除还需比对清单及未收录项，不能把确认后新增的文件顺带删除。不能可靠复核时中止。
+
+## 4. 事件、任务与重新连接
+
+[事件](https://v2.tauri.app/develop/calling-frontend/) 负载是 `{ apiVersion: 1, data }`，只发给已授权窗口。监听完成后再取快照，缓存这段时间内的消息。事件只通知更新，客户端可随时通过命令重新取数。v1 无需传递整个树或大型二进制流。
+
+| 事件名 | data | 消费规则 |
+| --- | --- | --- |
+| `fm:sources-dropped` | `{ sources, position? }` | 只发给接收拖放的窗口。`position` 为窗口物理像素坐标，结合当前命中的父节点逐项预览 |
+| `fm:tree-changed` | `sessionId, revision, origin, changedIds, parentIds, removedIds, reset` | changedIds 重取，parentIds 重读子页，removedIds 移出缓存。总 ID 超过 500 时置 reset 并清空三数组 |
+| `fm:job-changed` | `Job` | 按 jobId 与递增 seq 去重。进度最多每秒 10 次，终态立即发出。丢消息可用 job_get 核对 |
+| `fm:issues-changed` | `sessionId, revision, count` | 更新问题数，按需重新分页。不得推进树的消费游标 |
+| `fm:appearance-changed` | `Appearance` | 按本机设置版本去重，刷新主题变量并重绘可见画布 |
+
+每次项目修订提交后必发一条树事件，只有问题清单发生变化时也发送空 ID 数组。消费者丢弃旧会话和已消费的树版本。发现修订跳号、reset 或任务成功版本迟迟未收到时，读取 `project_state` 并重新获取当前可见分页。恢复焦点时核对修订号。命令结果与事件可能先后倒置，不能依赖送达顺序。
+
+```text
+queued → running → committing → succeeded
+queued / running → cancelling → cancelled
+queued / running / committing → failed
+running / cancelling / committing → needsRepair
+```
+
+- `processed` 统计已检查的条目，`total` 未知为 null。进度 100% 也不能代替终态。`seq` 在单任务内递增。
+- 取消与提交通过同一个状态切换点竞争。进入 committing 后不再接受取消。暂存清理及补偿成功才返回 cancelled 或 failed。无法确认磁盘最终状态进入 needsRepair 并登记问题。
+- `resultNodeId` 在成功时指向新建、导入或更新的节点。删除为 null，扫描为扫描根。失败和需修复状态的 `error` 采用统一 Fault。调用端在成功后展开目标父节点并选择结果。
+- 长任务的终态以 `job_get` 为准。已受理的任务发生错误时通过 Job 返回，禁止再次发起相同写操作。中断恢复先核对操作记录和磁盘，再给出终态。只恢复项目内已验证的状态，不能继续使用过期的外部来源授权。
+
+## 5. 错误处理
+
+`error.code` 决定分支逻辑。`message` 用于本地显示。`retryable=true` 表示条件改变后可重新尝试，不授权自动重放。已失败的调用采用新请求 ID，曾经成功受理但响应丢失则使用原 ID 查询或重试。
+
+| code | 客户端处理 |
+| --- | --- |
+| `UNSUPPORTED_VERSION`、`INVALID_ARGUMENT`、`REQUEST_REUSED` | 核对版本、类型、名称和请求 ID，修正后再发 |
+| `FORBIDDEN`、`OUTSIDE_ROOT`、`UNSAFE_LINK`、`CYCLE` | 停止操作，说明范围或结构限制，禁止自动放宽权限 |
+| `SESSION_CLOSED`、`SOURCE_EXPIRED`、`PLAN_EXPIRED` | 重开项目、重新选择来源或重新预览 |
+| `STALE_PLAN`、`STALE_VERSION`、`CURSOR_STALE` | 重新取数，保留草稿和选择。范围变化后再次确认 |
+| `NOT_FOUND`、`SOURCE_CHANGED`、`CONTENT_CHANGED` | 核对位置和内容，保留本地编辑，避免直接覆盖 |
+| `NAME_CONFLICT` | 显示建议名，选择保留两者或取消 |
+| `RUNNING_APP`、`FILE_IN_USE` | 提示关闭相关应用后重试。拒绝该顶层项，不提供绕过按钮 |
+| `ACCESS_DENIED`、`DISK_FULL`、`IO_ERROR` | 显示失败范围，条件恢复后可重新预览 |
+| `NO_HANDLER`、`UNSUPPORTED_CONTENT` | 提供定位，安全类型允许外部打开 |
+| `READ_ONLY`、`INDEX_INVALID`、`INDEX_BUSY`、`REPAIR_REQUIRED` | 根据原因只读查看、等待、恢复备份或核对受影响分支 |
+| `TRASH_UNAVAILABLE`、`TOO_LATE`、`INTERNAL` | 分别停止删除、继续跟踪任务、核对最终状态。不得静默改用永久删除 |
+
+## 6. 联调场景与验证
+
+以“毕业设计”为根。`s1` 为会话，`d1` 为“核心代码”。[联调样本](contracts/v1/examples.json) 固定了从导入预览、确认、进度、分支发布到重新读取的消息，以及运行中应用拒绝、外部改名和正文冲突。前后端以相同样本校验，拒绝把任务受理误当成成功。
+
+在项目根目录运行 `python contracts/v1/check.py`，使用 Python 标准库和 SQLite 创建隔离的内存数据库，核对文档、示例及数据库不变量。再运行 `python contracts/v1/check.py --tsc tsc`，使用本机的 TypeScript 5.9 编译器严格检查正反例。也可向 `--tsc` 传入 `typescript/lib/tsc.js` 的绝对路径，由 Node 执行。测试不需要启动应用或访问用户资料。
+
+Rust 实现阶段必须让同一组 JSON 通过 serde 往返测试，并对真实 Windows 文件、拖放、监听、回收站、断电恢复与 WebView2 离线安装做集成验收。当前契约测试不替代这些验证。
