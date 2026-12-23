@@ -169,6 +169,12 @@ def check_database():
     assert run("SELECT revision FROM project").fetchone() == (0,)
     assert not run("SELECT 1 FROM nodes WHERE id='pending'").fetchone()
 
+    run("INSERT INTO issues(id,part,reason,message,paths_json) VALUES('issue-1','project','interrupted','中断操作','[]')")
+    assert run("SELECT ignored FROM issues WHERE id='issue-1'").fetchone() == (0,)
+    blocked(lambda: run("UPDATE issues SET ignored=2 WHERE id='issue-1'"))
+    run("UPDATE issues SET ignored=1 WHERE id='issue-1'")
+    assert run("SELECT count(*) FROM issues WHERE ignored=0").fetchone() == (0,)
+
     run("BEGIN")
     db.executemany(insert, ((f"z{i}", "r" if i == 0 else f"z{i-1}", i,
                               "directory", "层", "层", None, None) for i in range(4096)))

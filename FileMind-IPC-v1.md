@@ -43,6 +43,8 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 
 `childCount: null` 表示尚未确定，`0` 表示已核实为空。`scan` 表示子项的扫描状态。`entryOnly` 返回 `excluded`，不会假装目录为空。文件未分配容器且未发生缺失时可返回 `complete` 和 0。`state` 为 `missing`、`inaccessible` 或 `conflict` 时只允许安全读取、核对和适用的修复操作。
 
+`nodes_children`、`childCount` 和 `nodes_search` 按当前可见路径返回结果。确认缺失的主体及其下级在分页前排除，仅伴生目录缺失时排除其下级并保留主体。忽略告警不影响可见性。`node_get` 仍可按原 ID 查询缺失记录和祖先，供定位上级和恢复使用。核对结果变化时会更新修订号并发送 `fm:tree-changed`，当前搜索也需刷新。
+
 ## 2. 命令清单
 
 表中简写与 [Commands](contracts/v1/ipc.ts) 同名。`Session` 只含 `sessionId`，`Target` 在其上增加 `nodeId`，`Versioned` 再增加 `expectedVersion`。`NodeResult` 为 `{ revision, node }`。每条命令的输入输出均置于前述信封内。
@@ -53,11 +55,16 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 | --- | --- | --- | --- |
 | `sources_pick` | `kind, multiple` | `{ sources }` | 打开原生选择器。用户取消返回空数组。一次最多 100 个顶层项 |
 | `project_preview` | `sourceId` | `ProjectPreview` | 只读探测目录、索引头、备份及根级样本，返回允许的打开方式 |
-| `project_open` | `previewId, mode` | `Project` | 只接受预览提供的模式，复核根和索引后打开。首层就绪即可返回，后台扫描 ID 放入 `activeJobIds` |
+| `project_pick_open` | `{}` | `Project \| null` | 使用 Windows 原生目录选择器选择根目录，选定后直接打开已有索引或首次绑定，取消返回 null。初始位置为“文档”，不预先展开任意最近项目路径 |
+| `project_recent_list` | `{}` | `{ projects: RecentProject[] }` | 按成功打开顺序返回最近的 12 项，最近的在前。每项含 recentId、name、displayRoot 和 ISO 时间 lastOpenedAt |
+| `project_recent_open` | `recentId` | `Project` | 从本地记录解析目录，复核项目身份后打开已有索引。目录或索引缺失时返回错误 |
+| `project_open` | `previewId, mode` | `Project` | 只接受预览提供的模式，复核根和索引后打开。首层就绪即可返回，可选的 `firstPage` 为根下前 100 项及游标，后台扫描 ID 放入 `activeJobIds` |
 | `project_state` | `Session` | `Project` | 获取当前根节点、修订号、只读状态、运行任务和问题数 |
-| `project_close` | `Session` | `{ closed: true }` | 前端先处理未保存草稿。活动写入未完成返回 `INDEX_BUSY`，可取消任务后等待终态再关闭 |
+| `project_close` | `Session` | `{ closed: true }` | 前端先处理未保存草稿。后台核对可在批次间关闭，已提交的索引保留。文件变更任务未完成时返回 `INDEX_BUSY` |
 
 原生选择器和拖放事件签发 `Source`。`sourceId` 绑定窗口、对象身份和原始路径，默认 10 分钟有效，`expiresAt` 为准。`previewId` 与 `planId` 默认 2 分钟有效，过期重新预览。已接收任务可保留本次来源访问范围直至终态。来源失效后重新选择。原生路径永不作为前端任意读写参数。
+
+最近项目保存在应用配置目录的独立 SQLite 数据库中，不写入项目索引。仅在项目成功打开后记录或提升顺序，同一路径重用原 `recentId`，最多保留 12 项。目录被移动、删除或不可访问，以及 `.filemind` 缺失时，列表仍保留原记录，`project_recent_open` 返回对应错误，不自动绑定新索引或改写记录。已存在的索引必须与记录中的项目身份一致，否则返回 `SOURCE_CHANGED`，调用方应改用 `project_pick_open` 明确选择目录。原生目录选择期间不持有项目服务状态锁，选择完成后才复核当前状态并直接打开。
 
 | 预览 status | 可返回的 choices | 确认语义 |
 | --- | --- | --- |
@@ -74,11 +81,11 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 | 命令 | data 入参 | data 成功值 | 行为 |
 | --- | --- | --- | --- |
 | `nodes_children` | `Target + PageQuery` | `Page<NodeView>` | 只读直接子项。未扫描的 lazy 目录首次请求触发后台扫描，返回当前页与节点状态变化通知 |
-| `nodes_search` | `Session + PageQuery + query` | `Page<NodeView> + partial` | 只搜已索引的标题和文件名，大小写不敏感。存在未索引范围时 `partial=true` |
+| `nodes_search` | `Session + PageQuery + query` | `Page<SearchResult> + partial` | 按已索引的标题和文件名搜索，大小写不敏感。每项在 `NodeView` 上增加只读的 `relativePath`，显示相对项目根目录的磁盘路径，含文件扩展名和实际伴生目录名。定位仍使用 `nodeId`。存在未索引范围时 `partial=true` |
 | `node_get` | `Target` | `NodeResult + ancestors` | 祖先 ID 从根到直接父节点。根的祖先为空。用于定位搜索结果 |
 | `node_title` | `Versioned + Title` | `NodeResult` | `custom` 必填标题，`auto` 清空自定义标题。两种方式都不重命名磁盘对象 |
 | `node_collapse` | `Versioned + collapsed` | `NodeResult` | 设置明确值，禁止以 toggle 作为协议语义 |
-| `node_open` | `Target + action` | `{ launched: true }` | `open` 交系统打开，`reveal` 定位。成功只表示请求已提交系统。脚本、可执行项等禁止从 open 启动 |
+| `node_open` | `Target + action` | `{ launched: true }` | `open` 交系统打开，`reveal` 定位，`projectBin` 仅可用根节点打开项目回收站。成功只表示请求已提交系统。脚本、可执行项等禁止从 open 启动 |
 | `content_read` | `Target` | `DocumentValue` | 返回文本或解析后的网址和内容版本 |
 | `content_write` | `Versioned + contentVersion, content` | `NodeResult + DocumentValue` | 同时核对两种版本和内容类型，保存并返回新快照。冲突时保留编辑草稿 |
 | `image_preview` | `Target + maxEdge` | `{ mime, base64 }` | 按需生成 PNG 预览。最长边 32–2048 像素，解码或输出超限返回 `UNSUPPORTED_CONTENT` |
@@ -91,19 +98,22 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 | --- | --- | --- | --- |
 | `change_preview` | `Session + change` | `Plan` | 生成有时限的只读计划，含原位置、目标、伴生目录、后代数及警告。预览不得创建目标 |
 | `change_unindexed` | `Session + PageQuery + planId` | `Page<string>` | 分页列出影响范围内未收录的相对路径，供删除确认 |
-| `change_commit` | `Session + planId` | `JobRef` | 确认并排队，只返回任务标识。重复提交同一已接受计划返回同一任务，禁止重复执行 |
+| `change_commit` | `Session + planId + allowProjectBin?` | `JobRef` | 确认并排队。仅删除时可传 `allowProjectBin: true` 授权系统无法回收时转入项目回收站。重复提交同一已接受计划返回同一任务，禁止重复执行 |
 | `job_get` | `JobRef` | `Job` | 查最新快照与终态。重开后可用同项目的新会话查询已知任务 ID |
 | `job_cancel` | `JobRef` | `Job` | 返回取消请求后的状态。不可取消阶段返回 `TOO_LATE`，已终态则返回原终态 |
-| `sync_scan` | `Target` | `JobRef` | 扫描当前分支，根表示全项目。按索引模式核对，同范围在途请求合并 |
-| `issues_list` | `Session + PageQuery` | `Page<Issue>` | 返回缺失、歧义、不可访问和未完成操作。成功核对或重新关联后清除对应问题 |
+| `sync_scan` | `Target` | `JobRef` | 文件核对所在目录的第一层，目录按索引模式核对当前分支，根表示全项目。同范围在途请求合并 |
+| `issues_list` | `Session + PageQuery` | `Page<Issue>` | 只返回未忽略（`ignored=0`）的缺失、歧义、不可访问和未完成操作。成功核对或重新关联后清除对应问题 |
+| `issue_ignore` | `Session + issueId` | `Snapshot`（`revision`） | 将指定告警持久化为已确认忽略。校验会话和 `issueId`，不存在时返回 `NOT_FOUND`。在事务内更新并推进 `project.revision`，随后发送 `fm:issues-changed` |
 | `appearance_get` | `{}` | `Appearance` | 读取本机应用设置，与项目关闭无关 |
 | `appearance_set` | `expectedVersion, theme, backgroundOpacity` | `Appearance` | 主题取 system、light、dark、forest。背景不透明度为 0–1，默认 1，不改变文字不透明度 |
+
+问题记录的 `ignored` 标记取 0 或 1，默认 0。`project_state.issueCount`、`fm:issues-changed.count` 和 `issues_list` 都只统计 `ignored=0` 的记录。忽略只确认告警，不删除磁盘文件、节点或父子关系，也不改变节点的真实 `state`。扫描仍发现同一节点同一 `(part, reason)` 问题时保留原问题行及其忽略状态，不重复生成未忽略记录；问题恢复或被扫描解决时删除该行并清除忽略状态，以后再次发生缺失会作为新问题重新告警。旧版 v1 索引在打开时于事务内执行 `ALTER TABLE issues ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0 CHECK (ignored IN (0,1))` 原地升级，既有问题默认未忽略，`user_version` 保持 1。
 
 ## 3. 变更意图与提交规则
 
 | change.op | 必填字段（不含 op） | 预检及完成效果 |
 | --- | --- | --- |
-| `create` | `parentId, draft, conflict` | 新建目录、文本、Word、Excel、PPT 或网址。网址额外必填 `url`，扩展名按类型生成。图片走 import |
+| `create` | `parentId, draft, conflict` | 新建目录、文本、Word、Excel、PPT 或网址。`draft` 的 `kind` 为 `text` 时接受 `{ kind:'text', title:string, text?:string }`，`text` 省略或为 `""` 均新建空正文；`text` 按 UTF-8 字节计上限 2 MiB，超限返回 `UNSUPPORTED_CONTENT`，非字符串（含 `null`）返回 `INVALID_ARGUMENT`。`kind` 为 `url` 时额外必填 `url`，`directory`、`docx`、`xlsx`、`pptx`、`url` 均禁止携带 `text` 字段（含 `null`），违反时返回 `INVALID_ARGUMENT`。提交时正文连同暂存文件一起写入并同步后再移动到目标路径，省略 `text` 的旧调用保持兼容。扩展名按类型生成，图片走 import |
 | `import` | `parentId, sourceId, indexMode, conflict` | 每次一个顶层项，只复制。文件传 full。目录默认 full，其他模式只影响索引深度。运行中应用目录直接拒绝 |
 | `rename` | `nodeId, newName, title, conflict` | `newName` 是含原扩展名的单段名称。`title` 为 Title 对象，控制导图标题。根禁止 |
 | `move` | `nodeId, parentId, beforeId, conflict` | 在目标父节点下插到锚点之前，null 表示末尾。锚点必须是目标直接子项且不能指向自身。禁止移动根或形成环 |
@@ -122,10 +132,10 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 
 | 事件名 | data | 消费规则 |
 | --- | --- | --- |
-| `fm:sources-dropped` | `{ sources, position? }` | 只发给接收拖放的窗口。`position` 为窗口物理像素坐标，结合当前命中的父节点逐项预览 |
+| `fm:sources-dropped` | `{ sources, position? }` | 只发给接收拖放的窗口。`position` 为窗口物理像素坐标，用于定位画布暂存卡片。连线选定父节点后才调用 `change_preview` |
 | `fm:tree-changed` | `sessionId, revision, origin, changedIds, parentIds, removedIds, reset` | changedIds 重取，parentIds 重读子页，removedIds 移出缓存。总 ID 超过 500 时置 reset 并清空三数组 |
 | `fm:job-changed` | `Job` | 按 jobId 与递增 seq 去重。进度最多每秒 10 次，终态立即发出。丢消息可用 job_get 核对 |
-| `fm:issues-changed` | `sessionId, revision, count` | 更新问题数，按需重新分页。不得推进树的消费游标 |
+| `fm:issues-changed` | `sessionId, revision, count` | `count` 为未忽略问题数。更新问题数，按需重新分页。不得推进树的消费游标 |
 | `fm:appearance-changed` | `Appearance` | 按本机设置版本去重，刷新主题变量并重绘可见画布 |
 
 每次项目修订提交后必发一条树事件，只有问题清单发生变化时也发送空 ID 数组。消费者丢弃旧会话和已消费的树版本。发现修订跳号、reset 或任务成功版本迟迟未收到时，读取 `project_state` 并重新获取当前可见分页。恢复焦点时核对修订号。命令结果与事件可能先后倒置，不能依赖送达顺序。
@@ -139,7 +149,7 @@ running / cancelling / committing → needsRepair
 
 - `processed` 统计已检查的条目，`total` 未知为 null。进度 100% 也不能代替终态。`seq` 在单任务内递增。
 - 取消与提交通过同一个状态切换点竞争。进入 committing 后不再接受取消。暂存清理及补偿成功才返回 cancelled 或 failed。无法确认磁盘最终状态进入 needsRepair 并登记问题。
-- `resultNodeId` 在成功时指向新建、导入或更新的节点。删除为 null，扫描为扫描根。失败和需修复状态的 `error` 采用统一 Fault。调用端在成功后展开目标父节点并选择结果。
+- `resultNodeId` 在成功时指向新建、导入或更新的节点。删除后指向父节点，`projectBin` 表示是否使用了项目回收站。扫描时指向扫描根。失败和需修复状态的 `error` 采用统一 Fault。调用端在成功后展开目标父节点并选择结果。
 - 长任务的终态以 `job_get` 为准。已受理的任务发生错误时通过 Job 返回，禁止再次发起相同写操作。中断恢复先核对操作记录和磁盘，再给出终态。只恢复项目内已验证的状态，不能继续使用过期的外部来源授权。
 
 ## 5. 错误处理

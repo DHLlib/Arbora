@@ -37,11 +37,20 @@ export const useMind=defineStore('mind',()=>{
  more.value[nodeId]=res.nextCursor??''
  return list
  }
- let loading=false,pending=false
- async function reload(){
- if(!project.value)return
- if(loading){pending=true;return}
- loading=true
+ const indexing=ref(false)
+ let loading:Promise<void>|undefined
+ let pending=false,refreshTimer=0,closing=false,issuesRevision=-1
+ function reload():Promise<void>{
+ pending=true
+ if(!loading)loading=(async()=>{
+   try{while(pending){pending=false;await reloadOnce()}}
+   finally{loading=undefined}
+ })()
+ return loading
+ }
+ async function reloadOnce(){
+ if(!project.value||closing)return
+ const owner=session.value.sessionId
  try{
  const state=await call('project_state',session.value)
  if(state.sessionId!==session.value.sessionId)return
@@ -49,34 +58,75 @@ export const useMind=defineStore('mind',()=>{
  const queue=[state.root],visible=new Set<string>()
  for(let i=0;i<queue.length;i++){
  const n=queue[i]
+ if(state.sessionId!==session.value.sessionId)return
  if(visible.has(n.nodeId)||n.collapsed||n.childCount===0)continue
  visible.add(n.nodeId)
  const amount=children.value[n.nodeId]?.length??0
  let list=await page(n.nodeId)
- while(list.length<amount&&more.value[n.nodeId])list=await page(n.nodeId,true)
+ while(!closing&&state.sessionId===session.value.sessionId&&list.length<amount&&more.value[n.nodeId])list=await page(n.nodeId,true)
  queue.push(...list)
  }
- for(const k of Object.keys(children.value))if(!visible.has(k))delete children.value[k]
- if(state.issueCount)issues.value=(await call('issues_list',{...session.value,cursor:null,limit:100})).items
- else issues.value=[]
- }finally{loading=false;if(pending){pending=false;void guard(reload)}}
+ if(state.sessionId!==session.value.sessionId)return
+ for(const k of Object.keys(children.value))if(!visible.has(k)){delete children.value[k];delete more.value[k]}
+ const nextIssues:Issue[]=[]
+ if(state.issueCount){
+   let cursor:string|null=null
+   do{
+     const page:Commands['issues_list']['output']=await call('issues_list',{sessionId:owner,cursor,limit:500})
+     if(closing||owner!==session.value.sessionId)return
+     if(page.revision!==state.revision){pending=true;return}
+     nextIssues.push(...page.items)
+     cursor=page.nextCursor
+   }while(cursor)
+ }
+ issues.value=nextIssues
+ issuesRevision=state.revision
+ }catch(e:any){
+   if(closing||owner!==session.value.sessionId)return
+   if(e?.code==='CURSOR_STALE'){pending=true;return}
+   throw e
+ }
  }
  async function wait(jobId:string){
  const ref={...session.value,jobId}
- for(;;){
+ while(!closing&&ref.sessionId===session.value.sessionId){
  const j=await call('job_get',ref)
+ if(ref.sessionId!==session.value.sessionId)return
  job.value=j
  if(j.state==='failed'||j.state==='needsRepair'){job.value=undefined;throw j.error}
  if(j.state==='cancelled'){job.value=undefined;throw new Error('已取消任务')}
- if(j.state==='succeeded'){job.value=undefined;return j.resultNodeId}
+ if(j.state==='succeeded'){
+   job.value=undefined
+   if(j.op==='trash')say(j.projectBin?'已移入项目回收站，可从顶部回收站按钮找回':'已移入 Windows 回收站')
+   return j.resultNodeId
+ }
  await new Promise(r=>setTimeout(r,160))
  }
  }
- async function start(previewId:string,mode:'open'|'bind'){
- const p=await call('project_open',{previewId,mode})
- project.value=p;selectedId.value=p.root.nodeId;await reload()
- for(const id of p.activeJobIds)await wait(id)
- await reload()
+ function start(p:Project){
+ const {firstPage,...state}=p
+ issues.value=[];issuesRevision=-1
+ project.value=state
+ selectedId.value=p.root.nodeId
+ if(firstPage&&!p.root.collapsed){
+   children.value[p.root.nodeId]=firstPage.items
+   more.value[p.root.nodeId]=firstPage.nextCursor??''
+ }
+ // Paint the first page without waiting for work outside the viewport.
+ if(!firstPage || p.issueCount || firstPage.items.some(n=>!n.collapsed&&n.childCount!==0))void guard(reload)
+ if(p.activeJobIds.length)void followScan(p.sessionId,p.activeJobIds[0])
+ }
+ async function followScan(s:string,id:string){
+   indexing.value=true
+   try{await wait(id)}
+   catch(e){if(!closing&&s===session.value.sessionId)report(e)}
+   finally{
+     if(s===session.value.sessionId){
+       window.clearTimeout(refreshTimer);refreshTimer=0
+       await guard(reload)
+       if(s===session.value.sessionId)indexing.value=false
+     }
+   }
  }
  async function toggle(n:NodeView){
  await call('node_collapse',{...target(n.nodeId),expectedVersion:n.version,collapsed:!n.collapsed})
@@ -88,16 +138,20 @@ export const useMind=defineStore('mind',()=>{
  const {node}=await call('node_get',target(a))
  if(node.collapsed)await call('node_collapse',{...target(a),expectedVersion:node.version,collapsed:false})
  let list=await page(a)
- while(!list.some(x=>x.nodeId===(ancestors[i+1]??nodeId))&&more.value[a])list=await page(a,true)
+ const next=ancestors[i+1]??nodeId
+ while(!list.some(x=>x.nodeId===next)&&more.value[a])list=await page(a,true)
+ // A warning can refer to a missing item or a child of a missing folder.
+ if(!list.some(x=>x.nodeId===next)){nodeId=a;break}
  }
  selectedId.value=nodeId
  await reload()
+ return nodeId
  }
  async function plan(change:Change):Promise<Plan>{
  return call('change_preview',{...session.value,change})
  }
- async function commit(p:Plan){
- const j=await call('change_commit',{...session.value,planId:p.planId})
+ async function commit(p:Plan,allowProjectBin=false){
+ const j=await call('change_commit',{...session.value,planId:p.planId,...(p.op==='trash'?{allowProjectBin}:{})})
  const result=await wait(j.jobId)
  await reload()
  if(result)await locate(result)
@@ -108,12 +162,28 @@ export const useMind=defineStore('mind',()=>{
  void guard(async()=>{
  appearance.value=await call('appearance_get',{})
  await on('fm:sources-dropped',v=>drop(v.sources,v.position))
- await on('fm:tree-changed',v=>{if(v.sessionId===session.value.sessionId&&v.revision>(project.value?.revision??0))void guard(reload)})
+ await on('fm:tree-changed',v=>{
+   if(v.sessionId!==session.value.sessionId||v.revision<=(project.value?.revision??0))return
+   if(v.origin!=='external'){void guard(reload);return}
+   scheduleRefresh()
+ })
+ await on('fm:issues-changed',v=>{
+   if(v.sessionId===session.value.sessionId&&v.revision>issuesRevision)scheduleRefresh()
+ })
  })
  }
+ function scheduleRefresh(){
+ if(!refreshTimer)refreshTimer=window.setTimeout(()=>{refreshTimer=0;void guard(reload)},100)
+ }
  async function close(){
- await call('project_close',session.value)
+ if(closing)return
+ closing=true
+ try{await call('project_close',session.value)}finally{closing=false}
+ indexing.value=false
+ pending=false
+ toast.value=''
+ window.clearTimeout(refreshTimer);refreshTimer=0;job.value=undefined
  project.value=undefined;children.value={};more.value={};issues.value=[];selectedId.value=''
  }
- return {project,selectedId,children,more,selected,session,target,job,appearance,toast,issues,say,report,guard,page,reload,wait,start,toggle,locate,plan,commit,install,close}
+ return {project,indexing,selectedId,children,more,selected,session,target,job,appearance,toast,issues,say,report,guard,page,reload,wait,start,toggle,locate,plan,commit,install,close}
 })

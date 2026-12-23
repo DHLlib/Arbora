@@ -1,10 +1,10 @@
-use crate::{change::Plan, disk::*, project::*};
+use crate::{change::Plan, disk::*, project::*, scan::Scan};
 use base64::Engine;
 use chrono::Utc;
 use notify::Watcher;
 use serde_json::{json, Value as V};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -21,14 +21,28 @@ struct Inner {
     commits: HashMap<String, V>,
     receipts: HashMap<String, (String, V, Result<V, V>)>,
     watcher: Option<notify::RecommendedWatcher>,
+    manual_scan: Option<(String, String)>,
 }
 #[derive(Clone, Default)]
 struct Service {
     inner: Arc<Mutex<Inner>>,
     jobs: Arc<Mutex<HashMap<String, V>>>,
+    root_picker: Arc<Mutex<()>>,
+}
+fn recent_file(app: &AppHandle) -> R<PathBuf> {
+    Ok(app.path().app_config_dir()
+        .map_err(|e| Fault("IO_ERROR", e.to_string()))?
+        .join("recent-projects.sqlite3"))
 }
 fn emit(app: &AppHandle, event: &str, v: V) {
     let _ = app.emit_to("main", event, json!({"apiVersion":1,"data":v}));
+}
+fn issue_count(p: &Project) -> rusqlite::Result<usize> {
+    p.db.query_row(
+        "SELECT count(*) FROM issues WHERE ignored=0",
+        [],
+        |r| r.get(0),
+    )
 }
 fn tree(app: &AppHandle, p: &Project, origin: &str) {
     if let Ok(rev) = p.rev() {
@@ -37,15 +51,20 @@ fn tree(app: &AppHandle, p: &Project, origin: &str) {
             "fm:tree-changed",
             json!({"sessionId":p.session,"origin":origin,"revision":rev,"changedIds":[],"parentIds":[],"removedIds":[],"reset":true}),
         );
-        let count =
-            p.db.query_row("SELECT count(*) FROM issues", [], |r| r.get::<_, usize>(0))
-                .unwrap_or(0);
+        let count = issue_count(p).unwrap_or(0);
         emit(
             app,
             "fm:issues-changed",
             json!({"sessionId":p.session,"revision":rev,"count":count}),
         );
     }
+}
+fn checked_path(app: &AppHandle, p: &Project, uid: &str, rev: i64) -> R<PathBuf> {
+    let result = p.open_path(uid);
+    if p.rev()? != rev {
+        tree(app, p, "external");
+    }
+    result
 }
 fn active(v: &V) -> bool {
     matches!(
@@ -116,7 +135,14 @@ fn appearance(app: &AppHandle, d: &V, write: bool) -> R<V> {
     Ok(next)
 }
 impl Service {
-    fn spawn(&self, app: &AppHandle, p: &Project, plan: Option<Plan>, node: String) -> R<V> {
+    fn spawn(
+        &self,
+        app: &AppHandle,
+        p: &Project,
+        plan: Option<Plan>,
+        node: String,
+        initial: Option<Scan>,
+    ) -> R<V> {
         let jid = id();
         let session = p.session.clone();
         let app = app.clone();
@@ -126,13 +152,7 @@ impl Service {
             .map(|v| v.input["op"].clone())
             .unwrap_or(json!("scan"));
         let mut jobs = self.jobs.lock().unwrap();
-        if let Some(j) = jobs
-            .values()
-            .find(|v| v["sessionId"] == session && active(v))
-        {
-            if op == "scan" && j["op"] == "scan" {
-                return Ok(json!({"sessionId":session,"jobId":j["jobId"]}));
-            }
+        if jobs.values().any(|v| v["sessionId"] == session && active(v)) {
             return err("INDEX_BUSY", "项目正在处理任务，请稍后重试");
         }
         let mut job = json!({"jobId":jid,"sessionId":session,"seq":0,"processed":0,"total":null,"bytesCopied":"0","state":"queued","op":op});
@@ -143,7 +163,7 @@ impl Service {
             let mut last = Instant::now() - Duration::from_secs(1);
             let mut progress = |n: u64, b: u64, commit: bool| -> R<()> {
                 let mut jobs = s.jobs.lock().unwrap();
-                if jobs[&jid]["state"] == "cancelling" {
+                if jobs.get(&jid).is_none_or(|j| j["state"] == "cancelling") {
                     return err("IO_ERROR", "任务已取消");
                 }
                 job["processed"] = json!(n);
@@ -157,6 +177,7 @@ impl Service {
                 }
                 Ok(())
             };
+            let mut project_bin = false;
             let result = (|| -> R<(String, i64)> {
                 progress(0, 0, false)?;
                 let ctx = json!({"sessionId":session});
@@ -164,22 +185,30 @@ impl Service {
                     let st = s.inner.lock().unwrap();
                     let p = get_session(&st, &ctx)?;
                     let uid = p.apply(&plan, &jid, &mut progress)?;
+                    if plan.input["op"] == "trash" {
+                        project_bin = p.root.join(".filemind-recycle").join(&jid).is_dir();
+                    }
                     tree(&app, p, "user");
                     return Ok((uid, p.rev()?));
                 }
-                let mut queue = VecDeque::from([node.clone()]);
-                let mut n = 0;
-                let mut seen = std::collections::HashSet::new();
-                while let Some(uid) = queue.pop_front() {
-                    if !seen.insert(uid.clone()) {
-                        return err("CYCLE", "节点存在循环");
+                let mut scan = match initial {
+                    Some(scan) => scan,
+                    None => {
+                        let st = s.inner.lock().unwrap();
+                        Scan::refresh(get_session(&st, &ctx)?, &node)?
                     }
-                    progress(n, 0, false)?;
+                };
+                while !scan.done() {
                     let st = s.inner.lock().unwrap();
                     let p = get_session(&st, &ctx)?;
-                    queue.extend(p.scan_one(&uid)?);
-                    n += 1;
+                    let dirty = scan.batch(p, false, |n| progress(n, 0, false))?;
+                    if dirty {
+                        tree(&app, p, "external");
+                    }
+                    drop(st);
+                    std::thread::yield_now();
                 }
+                progress(scan.processed, 0, false)?;
                 let st = s.inner.lock().unwrap();
                 let p = get_session(&st, &ctx)?;
                 tree(&app, p, "external");
@@ -187,9 +216,15 @@ impl Service {
             })();
             let should_sync = result.is_err();
             let mut jobs = s.jobs.lock().unwrap();
+            if !jobs.contains_key(&jid) {
+                return;
+            }
             job["seq"] = json!(jobs[&jid]["seq"].as_u64().unwrap_or(0) + 1);
             match result {
                 Ok((uid, rev)) => {
+                    if job["op"] == "trash" {
+                        job["projectBin"] = json!(project_bin);
+                    }
                     job["state"] = json!("succeeded");
                     job["resultNodeId"] = json!(uid);
                     job["revision"] = json!(rev);
@@ -216,12 +251,131 @@ impl Service {
         });
         Ok(reference)
     }
+    fn open_project(&self, app: &AppHandle, st: &mut Inner, path: &std::path::Path, bind: bool) -> R<V> {
+        if st.project.is_some() {
+            return err("INDEX_BUSY", "请先关闭当前项目");
+        }
+        let watcher_service = self.clone();
+        let handle = app.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        // Bound the notification backlog independently of the number of writes.
+        // A storm or lost OS event degrades to one full reconciliation.
+        let changed = Arc::new(Mutex::new(Some(HashSet::<PathBuf>::new())));
+        let inbox = changed.clone();
+        // Subscribe before the first directory snapshot, including on reopen.
+        // Changes during startup are queued until the initial job finishes.
+        let watch_path = fs::canonicalize(path)?;
+        let root = watch_path.clone();
+        let watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                let mut guard = inbox.lock().unwrap();
+                match event {
+                    Ok(e) if !e.need_rescan() && !e.paths.is_empty() => {
+                        if matches!(e.kind, notify::EventKind::Access(_)) {
+                            return;
+                        }
+                        if let Some(paths) = guard.as_mut() {
+                            for path in e.paths {
+                                if let Ok(relative) = path.strip_prefix(&root) {
+                                    if relative.iter().any(|s| {
+                                        s.to_string_lossy()
+                                            .to_uppercase()
+                                            .starts_with(".FILEMIND")
+                                    }) {
+                                        continue;
+                                    }
+                                }
+                                if let Some(parent) = path.parent() {
+                                    paths.insert(parent.to_owned());
+                                }
+                                if paths.len() > 64 {
+                                    *guard = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => *guard = None,
+                }
+                if !guard.as_ref().is_some_and(HashSet::is_empty) {
+                    let _ = tx.try_send(());
+                }
+            }).and_then(|mut watcher| {
+                watcher.watch(&watch_path, notify::RecursiveMode::Recursive)?;
+                Ok(watcher)
+            });
+        let (p, scan) = Project::open_with_scan(path, bind)?;
+        let first = p.page(&json!({"nodeId":p.rid,"limit":100,"cursor":null}), false)?;
+        let sid = p.session.clone();
+        st.watcher = watcher.ok();
+        let polling = st.watcher.is_none();
+        std::thread::spawn(move || loop {
+            if polling {
+                // Volumes that reject recursive notifications still converge.
+                std::thread::sleep(Duration::from_secs(5));
+            } else if rx.recv().is_err() {
+                return;
+            } else {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            loop {
+                let st = watcher_service.inner.lock().unwrap();
+                let Some(p) = st.project.as_ref().filter(|p| p.session == sid) else {
+                    return;
+                };
+                if watcher_service.jobs.lock().unwrap().values().any(active) {
+                    drop(st);
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let parents = if polling {
+                    None
+                } else {
+                    let mut queue = changed.lock().unwrap();
+                    while rx.try_recv().is_ok() {}
+                    std::mem::replace(&mut *queue, Some(HashSet::new()))
+                };
+                let scan = parents.as_ref().and_then(|paths| Scan::changes(p, paths).ok());
+                if !scan.as_ref().is_some_and(Scan::done) {
+                    let _ = watcher_service.spawn(&handle, p, None, p.rid.clone(), scan);
+                }
+                break;
+            }
+        });
+        let session = p.session.clone();
+        if !scan.done() {
+            self.spawn(app, &p, None, p.rid.clone(), Some(scan))?;
+        }
+        st.project = Some(p);
+        let mut state =
+            self.dispatch(app, st, "project_state", &json!({"sessionId":session}))?;
+        state["firstPage"] = first;
+        let project = st.project.as_ref().unwrap();
+        if let Err(error) = recent_file(app).and_then(|file| {
+            crate::recent_projects::remember(&file, &project.root, &project.project_id)
+        }) {
+            eprintln!("无法保存最近项目：{}", error.1);
+        }
+        Ok(state)
+    }
     fn dispatch(&self, app: &AppHandle, st: &mut Inner, cmd: &str, d: &V) -> R<V> {
         match cmd {
+            "project_recent_list" => return crate::recent_projects::list(&recent_file(app)?),
+            "project_recent_open" => {
+                if st.project.is_some() {
+                    return err("INDEX_BUSY", "请先关闭当前项目");
+                }
+                let (root, _pin) = crate::recent_projects::resolve(&recent_file(app)?, field(d, "recentId")?)?;
+                return self.open_project(app, st, &root, false);
+            }
             "appearance_get" | "appearance_set" => {
                 return appearance(app, d, cmd == "appearance_set")
             }
             "sources_pick" => {
+                #[cfg(test)]
+                if let Some(fixture) = app.try_state::<desktop_test::Fixture>() {
+                    return Ok(json!({"sources":[st.issue(fixture.next())?]}));
+                }
                 let dialog = rfd::FileDialog::new();
                 let many = d["multiple"].as_bool().ok_or_else(invalid)?;
                 let selected = match (field(d, "kind")?, many) {
@@ -236,6 +390,7 @@ impl Service {
                 }
                 let sources = selected
                     .into_iter()
+                    .filter(|p| !office_owner_file(p))
                     .map(|p| st.issue(p))
                     .collect::<R<Vec<_>>>()?;
                 return Ok(json!({"sources":sources}));
@@ -248,15 +403,16 @@ impl Service {
                 let mut status = if bind { "new" } else { "ready" };
                 if !bind {
                     normal(&db)?;
-                    if rusqlite::Connection::open_with_flags(
+                    match rusqlite::Connection::open_with_flags(
                         &db,
                         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                     )
                     .map_err(Fault::from)
                     .and_then(|db| validate(&db))
-                    .is_err()
                     {
-                        status = "foreign"
+                        Ok(()) => {}
+                        Err(Fault("INDEX_INVALID", _)) => status = "foreign",
+                        Err(error) => return Err(error),
                     }
                 }
                 if bind && p.join(".filemind.json").exists() {
@@ -266,7 +422,14 @@ impl Service {
                 st.previews
                     .insert(preview.clone(), (sid.into(), bind, Instant::now()));
                 let samples = fs::read_dir(&p)?
-                    .filter_map(|e| name(&e.ok()?.path()).ok())
+                    .filter_map(|e| {
+                        let file = e.ok()?;
+                        let n = name(&file.path()).ok()?;
+                        if office_owner_name(&n) && file.file_type().ok()?.is_file() {
+                            return None;
+                        }
+                        Some(n)
+                    })
                     .filter(|n| safe(n).is_ok())
                     .take(6)
                     .collect::<Vec<_>>();
@@ -287,45 +450,7 @@ impl Service {
                     return Err(invalid());
                 }
                 let path = st.source(&sid)?;
-                let p = Project::open(&path, bind)?;
-                let sid = p.session.clone();
-                let watcher_service = self.clone();
-                let handle = app.clone();
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                if let Ok(mut w) =
-                    notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                        if event.is_err()
-                            || event.is_ok_and(|e| {
-                                !matches!(e.kind, notify::EventKind::Access(_))
-                                    && e.paths
-                                        .iter()
-                                        .any(|p| name(p).is_ok_and(|n| safe(&n).is_ok()))
-                            })
-                        {
-                            let _ = tx.try_send(());
-                        }
-                    })
-                {
-                    if w.watch(&p.root, notify::RecursiveMode::Recursive).is_ok() {
-                        st.watcher = Some(w);
-                        std::thread::spawn(move || {
-                            while rx.recv().is_ok() {
-                                std::thread::sleep(Duration::from_millis(450));
-                                while rx.try_recv().is_ok() {}
-                                let st = watcher_service.inner.lock().unwrap();
-                                if let Some(p) = st.project.as_ref().filter(|p| p.session == sid) {
-                                    let _ = watcher_service.spawn(&handle, p, None, p.rid.clone());
-                                } else {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                }
-                let session = p.session.clone();
-                self.spawn(app, &p, None, p.rid.clone())?;
-                st.project = Some(p);
-                return self.dispatch(app, st, "project_state", &json!({"sessionId":session}));
+                return self.open_project(app, st, &path, bind);
             }
             _ => {}
         }
@@ -341,21 +466,29 @@ impl Service {
                     .filter(|v| active(v) && v["sessionId"] == p.session)
                     .map(|v| v["jobId"].clone())
                     .collect::<Vec<_>>();
-                let issues =
-                    p.db.query_row("SELECT count(*) FROM issues", [], |r| r.get::<_, usize>(0))?;
+                let issues = issue_count(p)?;
                 Ok(
                     json!({"projectId":p.project_id,"sessionId":p.session,"readOnly":false,"revision":rev,"root":p.get(&p.rid)?,"activeJobIds":active_ids,"issueCount":issues}),
                 )
             }
             "project_close" => {
-                if self.jobs.lock().unwrap().values().any(active) {
+                // This lock is acquired only between scan transactions. Dropping the
+                // session here retires its scan. Mutating file jobs must finish first.
+                if self
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|j| active(j) && j["op"] != "scan")
+                {
                     return err("INDEX_BUSY", "请等待任务完成或先取消");
                 }
                 st.watcher = None;
                 st.project = None;
                 st.plans.clear();
                 st.commits.clear();
-                st.receipts.clear();
+                st.receipts.retain(|_, (cmd, _, _)| matches!(cmd.as_str(),
+                    "project_open" | "project_pick_open" | "project_recent_open" | "project_close" | "appearance_set"));
                 self.jobs.lock().unwrap().clear();
                 Ok(json!({"closed":true}))
             }
@@ -363,20 +496,25 @@ impl Service {
             "nodes_children" => {
                 let uid = field(d, "nodeId")?;
                 let node = p.get(uid)?;
-                if node["kind"] == "directory"
-                    && node["indexMode"] == "lazy"
-                    && node["scan"] == "unscanned"
-                {
-                    self.spawn(app, p, None, uid.into())?;
+                // Prioritize a newly expanded folder over the pending depth-first walk.
+                // One level only, so an expansion never waits for a whole subtree.
+                if node["kind"] == "directory" && node["scan"] == "unscanned" {
+                    let mut level = Scan::start(p, uid)?;
+                    if level.batch(p, true, |_| Ok(()))? {
+                        tree(app, p, "external");
+                    }
                 }
                 p.page(d, false)
             }
-            "issues_list" => {
-                let mut q = p.db.prepare(
-                    "SELECT id,node_id,part,reason,message FROM issues ORDER BY id LIMIT 500",
-                )?;
-                let list=q.query_map([],|r|Ok(json!({"issueId":r.get::<_,String>(0)?,"nodeId":r.get::<_,Option<String>>(1)?,"part":r.get::<_,String>(2)?,"reason":r.get::<_,String>(3)?,"message":r.get::<_,String>(4)?,"paths":[]})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(json!({"revision":rev,"items":list,"nextCursor":null}))
+            "issues_list" => p.issues_page(d),
+            "issue_ignore" => {
+                let result = p.ignore_issue(field(d, "issueId")?)?;
+                emit(
+                    app,
+                    "fm:issues-changed",
+                    json!({"sessionId":p.session,"revision":result["revision"],"count":issue_count(p)?}),
+                );
+                Ok(result)
             }
             "change_preview" => {
                 let change = &d["change"];
@@ -401,7 +539,11 @@ impl Service {
                     .get(pid)
                     .filter(|x| x.expires > Utc::now())
                     .ok_or_else(|| Fault("PLAN_EXPIRED", "计划已过期，请重试".into()))?;
-                let j = self.spawn(app, p, Some(plan.clone()), String::new())?;
+                let mut accepted = plan.clone();
+                if accepted.input["op"] == "trash" {
+                    accepted.input["allowProjectBin"] = json!(d["allowProjectBin"] == true);
+                }
+                let j = self.spawn(app, p, Some(accepted), String::new(), None)?;
                 st.commits.insert(pid.into(), j.clone());
                 Ok(j)
             }
@@ -442,7 +584,18 @@ impl Service {
                 };
                 Ok(json!({"revision":plan.output["revision"],"items":items,"nextCursor":next}))
             }
-            "sync_scan" => self.spawn(app, p, None, field(d, "nodeId")?.into()),
+            "sync_scan" => {
+                let uid = field(d, "nodeId")?;
+                if let Some((scope, jid)) = &st.manual_scan {
+                    if scope == uid && self.jobs.lock().unwrap().get(jid)
+                        .is_some_and(|j| j["sessionId"] == p.session && active(j) && j["state"] != "cancelling") {
+                        return Ok(json!({"sessionId":p.session,"jobId":jid}));
+                    }
+                }
+                let job = self.spawn(app, p, None, uid.into(), None)?;
+                st.manual_scan = Some((uid.into(), field(&job, "jobId")?.into()));
+                Ok(job)
+            }
             _ => {
                 let uid = field(d, "nodeId")?;
                 let n = p.get(uid)?;
@@ -460,6 +613,14 @@ impl Service {
                     "node_title" | "node_collapse" => {
                         if d["expectedVersion"] != n["version"] {
                             return err("STALE_VERSION", "该节点已更新，请刷新");
+                        }
+                        // The user can expand a previously indexed folder before
+                        // the background walk or a batched notification gets here.
+                        if cmd == "node_collapse" && d["collapsed"] == false
+                            && n["state"] == "ok" && n["indexMode"] != "entryOnly"
+                            && (n["kind"] == "directory" || n["container"].is_string())
+                        {
+                            Scan::start(p, uid)?.batch(p, true, |_| Ok(()))?;
                         }
                         let mut v = json!({});
                         let t = p.db.unchecked_transaction()?;
@@ -493,7 +654,7 @@ impl Service {
                         tree(app, p, "user");
                         Ok(v)
                     }
-                    "content_read" => Ok(read(&p.path(uid)?)?.0),
+                    "content_read" => Ok(read(&checked_path(app, p, uid, rev)?)?.0),
                     "image_preview" => {
                         let edge = d["maxEdge"]
                             .as_u64()
@@ -501,7 +662,7 @@ impl Service {
                             .ok_or_else(invalid)? as u32;
                         let unsupported =
                             || Fault("UNSUPPORTED_CONTENT", "不能生成图片预览".into());
-                        let path = p.path(uid)?;
+                        let path = checked_path(app, p, uid, rev)?;
                         if kind(&path) != "image" {
                             return Err(unsupported());
                         }
@@ -525,7 +686,12 @@ impl Service {
                         )
                     }
                     "node_open" => {
-                        let path = p.path(uid)?;
+                        if d["action"] == "projectBin" && uid == p.rid {
+                            let dir = p.recycle_dir()?;
+                            open::that_detached(shell_path(&dir)?)?;
+                            return Ok(json!({"launched":true}));
+                        }
+                        let path = checked_path(app, p, uid, rev)?;
                         let clean = path
                             .to_string_lossy()
                             .trim_start_matches(r"\\?\")
@@ -587,6 +753,8 @@ impl Service {
             }
             return Ok(pass(job.clone()));
         }
+        // A retried pick waits for the first result, including cancellation.
+        let _picker = (cmd == "project_pick_open").then(|| self.root_picker.lock().unwrap());
         let mut state = self.inner.lock().unwrap();
         if let Some((name, input, result)) = state.receipts.get(key) {
             if name == cmd && input == d {
@@ -594,13 +762,34 @@ impl Service {
             }
             return Err(fail(Fault("REQUEST_REUSED", "请求标识已使用".into())));
         }
-        let result = self
-            .dispatch(&app, &mut state, cmd, d)
-            .map(pass)
-            .map_err(fail);
+        let result = if cmd == "project_pick_open" && state.project.is_none() {
+            drop(state);
+            #[cfg(test)]
+            let selected = if let Some(fixture) = app.try_state::<desktop_test::Fixture>() {
+                Ok(Some(fixture.next()))
+            } else {
+                crate::root_picker::pick(&app)
+            };
+            #[cfg(not(test))]
+            let selected = crate::root_picker::pick(&app);
+            state = self.inner.lock().unwrap();
+            selected.and_then(|path| match path {
+                None => Ok(V::Null),
+                Some(root) => {
+                    let bind = !root.join(".filemind").try_exists()?;
+                    self.open_project(&app, &mut state, &root, bind)
+                }
+            })
+        } else if cmd == "project_pick_open" {
+            err("INDEX_BUSY", "请先关闭当前项目")
+        } else {
+            self.dispatch(&app, &mut state, cmd, d)
+        }.map(pass).map_err(fail);
         if matches!(
             cmd,
             "project_open"
+                | "project_pick_open"
+                | "project_recent_open"
                 | "project_close"
                 | "appearance_set"
                 | "node_title"
@@ -608,6 +797,7 @@ impl Service {
                 | "change_commit"
                 | "content_write"
                 | "sync_scan"
+                | "issue_ignore"
         ) {
             state
                 .receipts
@@ -624,32 +814,134 @@ macro_rules! endpoints{
  let svc=app.state::<Service>().inner().clone();
  tauri::async_runtime::spawn_blocking(move||svc.handle(app,stringify!($name),request)).await.map_err(|_|json!("internal error"))?
  })+
-  pub fn run(){
-  let mut context=tauri::generate_context!();
-  if let Some(dir)=std::env::var_os("FILEMIND_DATA_DIR"){
-  context.config_mut().app.app_directories_override=Some(tauri::utils::config::AppDirectoriesOverride::Root(dir.into()));
+  fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>)->bool + Send + Sync + 'static {
+    tauri::generate_handler![$($name),+]
   }
-  tauri::Builder::default().manage(Service::default())
- .on_window_event(|window,event|{
- if let WindowEvent::DragDrop(DragDropEvent::Drop{paths,position})=event{
- let service=window.state::<Service>().inner().clone();
- let paths=paths.clone();let app=window.app_handle().clone();let position=*position;
- std::thread::spawn(move||{
- let mut st=service.inner.lock().unwrap();
- let sources=paths.into_iter().take(100).filter_map(|p|st.issue(p).ok()).collect::<Vec<_>>();
- emit(&app,"fm:sources-dropped",json!({"sources":sources,"position":{"x":position.x,"y":position.y}}));
- });
  }
- })
- .invoke_handler(tauri::generate_handler![$($name),+])
-  .run(context).expect("failed to launch FileMind");
- }
- }
+}
+#[cfg(test)]
+mod desktop_test;
+
+#[cfg(test)]
+mod issue_command_tests {
+    use super::*;
+
+    #[test]
+    fn issue_ignore_validates_session_and_issue_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("missing.txt"), "present").unwrap();
+        let p = Project::open(dir.path(), true).unwrap();
+        let mut inner = Inner::default();
+        assert!(matches!(
+            get_session(&inner, &json!({"sessionId":p.session})),
+            Err(Fault("SESSION_CLOSED", _))
+        ));
+        inner.project = Some(p);
+        assert!(matches!(
+            get_session(&inner, &json!({"sessionId":"wrong-session"})),
+            Err(Fault("SESSION_CLOSED", _))
+        ));
+        let session = inner.project.as_ref().unwrap().session.clone();
+        let current = get_session(&inner, &json!({"sessionId":session})).unwrap();
+        assert!(matches!(
+            current.ignore_issue("not-an-issue"),
+            Err(Fault("NOT_FOUND", _))
+        ));
+        assert!(matches!(field(&json!({"issueId":""}), "issueId"), Err(Fault("INVALID_ARGUMENT", _))));
+    }
+}
+
+fn configure_window(context: &mut tauri::Context<tauri::Wry>) {
+    // Relative app directory overrides resolve against the executable, even
+    // when Explorer or a shortcut supplies a different working directory.
+    #[cfg(feature = "portable")]
+    let profile = Some(PathBuf::from(crate::portable::DATA_DIR));
+    #[cfg(not(feature = "portable"))]
+    let profile = std::env::var_os("FILEMIND_DATA_DIR").map(PathBuf::from);
+    if let Some(dir) = profile {
+        context.config_mut().app.app_directories_override =
+            Some(tauri::utils::config::AppDirectoriesOverride::Root(dir));
+    }
+    // Take ownership of creation so WebView2 failures reach the user instead
+    // of panicking in Tauri's automatic window setup in a console-less EXE.
+    context.config_mut().app.windows[0].create = false;
+}
+
+fn show_main(app: &tauri::App) -> tauri::Result<()> {
+    tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?.build()?;
+    Ok(())
+}
+
+fn startup_failed(error: impl std::fmt::Display) -> ! {
+    let hint = if cfg!(feature = "portable") {
+        "请把压缩包完整解压到可写目录，确认能在程序旁创建 .filemind-data 文件夹，并检查 WebView2 运行时。"
+    } else {
+        "请检查应用数据目录的写入权限和 WebView2 运行时。"
+    };
+    let message = format!("无法打开 FileMind 窗口。{hint}\n\n{error}");
+    eprintln!("{message}");
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("FileMind 启动失败")
+        .set_description(message)
+        .show();
+    std::process::exit(1)
+}
+
+pub fn run() {
+    #[cfg(feature = "portable")]
+    if let Err(error) =
+        std::env::current_exe().and_then(|exe| crate::portable::configure_sqlite(&exe))
+    {
+        startup_failed(format!("无法初始化索引临时目录。{error}"));
+    }
+    let mut context = tauri::generate_context!();
+    configure_window(&mut context);
+    tauri::Builder::default()
+        .manage(Service::default())
+        .setup(|app| {
+            if let Err(error) = show_main(app) {
+                startup_failed(error);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event {
+                let service = window.state::<Service>().inner().clone();
+                let paths = paths.clone();
+                let app = window.app_handle().clone();
+                let position = *position;
+                std::thread::spawn(move || {
+                    let mut inputs = paths
+                        .into_iter()
+                        .take(100)
+                        .filter(|p| !office_owner_file(p))
+                        .peekable();
+                    // An owner-only drop is intentional filtering, not a read error.
+                    if inputs.peek().is_none() {
+                        return;
+                    }
+                    let mut st = service.inner.lock().unwrap();
+                    let sources = inputs.filter_map(|p| st.issue(p).ok()).collect::<Vec<_>>();
+                    emit(
+                        &app,
+                        "fm:sources-dropped",
+                        json!({"sources":sources,"position":{"x":position.x,"y":position.y}}),
+                    );
+                });
+            }
+        })
+        .invoke_handler(handler())
+        .run(context)
+        .unwrap_or_else(|error| startup_failed(error));
 }
 endpoints!(
     sources_pick,
     project_preview,
     project_open,
+    project_pick_open,
+    project_recent_list,
+    project_recent_open,
     project_state,
     project_close,
     nodes_children,
@@ -668,6 +960,7 @@ endpoints!(
     job_cancel,
     sync_scan,
     issues_list,
+    issue_ignore,
     appearance_get,
     appearance_set
 );

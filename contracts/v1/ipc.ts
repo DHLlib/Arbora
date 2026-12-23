@@ -23,6 +23,10 @@ export interface NodeView {
   indexMode: IndexMode
   scan: 'unscanned' | 'scanning' | 'complete' | 'excluded' | 'incomplete'
 }
+export interface SearchResult extends NodeView {
+  /** 项目根目录下的相对磁盘路径，仅用于显示。 */
+  relativePath: string
+}
 export interface Session { sessionId: Id }
 export interface Target extends Session { nodeId: Id }
 export interface Versioned extends Target { expectedVersion: Revision }
@@ -32,6 +36,7 @@ export interface Project extends Session, Snapshot {
   root: NodeView
   readOnly: boolean
   activeJobIds: Id[]
+  firstPage?: Page<NodeView>
   issueCount: number
 }
 export interface Source {
@@ -40,6 +45,12 @@ export interface Source {
   kind: 'directory' | 'file'
   displayPath: string
   expiresAt: string
+}
+export interface RecentProject {
+  recentId: Id
+  name: string
+  displayRoot: string
+  lastOpenedAt: string
 }
 export type OpenMode = 'bind' | 'open' | 'readOnly' | 'restoreBackup' | 'rebuild'
 export interface ProjectPreview {
@@ -54,7 +65,8 @@ export interface ProjectPreview {
 export interface PageQuery { cursor: string | null; limit: number }
 export interface Page<T> extends Snapshot { items: T[]; nextCursor: string | null }
 export type Draft =
-  | { kind: 'directory' | 'text' | 'docx' | 'xlsx' | 'pptx'; title: string }
+  | { kind: 'directory' | 'docx' | 'xlsx' | 'pptx'; title: string }
+  | { kind: 'text'; title: string; text?: string }
   | { kind: 'url'; title: string; url: string }
 export type Title =
   | { titleMode: 'auto' }
@@ -118,7 +130,7 @@ export interface JobBase extends JobRef {
 }
 export type Job = JobBase & (
   | { state: 'queued' | 'running' | 'cancelling' | 'committing' }
-  | { state: 'succeeded'; revision: Revision; resultNodeId: Id | null }
+  | { state: 'succeeded'; revision: Revision; resultNodeId: Id | null; projectBin?: boolean }
   | { state: 'failed' | 'needsRepair'; error: Fault }
   | { state: 'cancelled' }
 )
@@ -143,24 +155,28 @@ export interface Commands {
   sources_pick: Call<{ kind: 'folder' | 'file' | 'any'; multiple: boolean }, { sources: Source[] }>
   project_preview: Call<{ sourceId: Id }, ProjectPreview>
   project_open: Call<{ previewId: Id; mode: OpenMode }, Project>
+  project_pick_open: Call<Empty, Project | null>
+  project_recent_list: Call<Empty, { projects: RecentProject[] }>
+  project_recent_open: Call<{ recentId: Id }, Project>
   project_state: Call<Session, Project>
   project_close: Call<Session, { closed: true }>
   nodes_children: Call<Target & PageQuery, Page<NodeView>>
-  nodes_search: Call<Session & PageQuery & { query: string }, Page<NodeView> & { partial: boolean }>
+  nodes_search: Call<Session & PageQuery & { query: string }, Page<SearchResult> & { partial: boolean }>
   node_get: Call<Target, NodeResult & { ancestors: Id[] }>
   node_title: Call<Versioned & Title, NodeResult>
   node_collapse: Call<Versioned & { collapsed: boolean }, NodeResult>
-  node_open: Call<Target & { action: 'open' | 'reveal' }, { launched: true }>
+  node_open: Call<Target & { action: 'open' | 'reveal' | 'projectBin' }, { launched: true }>
   content_read: Call<Target, DocumentValue>
   content_write: Call<Versioned & { contentVersion: string; content: Content }, NodeResult & DocumentValue>
   image_preview: Call<Target & { maxEdge: number }, { mime: 'image/png'; base64: string }>
   change_preview: Call<Session & { change: Change }, Plan>
   change_unindexed: Call<Session & PageQuery & { planId: Id }, Page<string>>
-  change_commit: Call<Session & { planId: Id }, JobRef>
+  change_commit: Call<Session & { planId: Id; allowProjectBin?: boolean }, JobRef>
   job_get: Call<JobRef, Job>
   job_cancel: Call<JobRef, Job>
   sync_scan: Call<Target, JobRef>
   issues_list: Call<Session & PageQuery, Page<Issue>>
+  issue_ignore: Call<Session & { issueId: Id }, Snapshot>
   appearance_get: Call<Empty, Appearance>
   appearance_set: Call<{ expectedVersion: Revision; theme: Theme; backgroundOpacity: number }, Appearance>
 }

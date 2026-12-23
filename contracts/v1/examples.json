@@ -455,5 +455,25 @@
         "retryable": true
       }
     }
+  },
+  {
+    "command": "issue_ignore",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-12",
+        "data": {
+          "sessionId": "s1",
+          "issueId": "issue-1"
+        }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1,
+      "requestId": "req-12",
+      "data": {
+        "revision": 13
+      }
+    }
   }
 ]

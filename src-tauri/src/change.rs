@@ -1,6 +1,6 @@
-use crate::{disk::*, project::*};
+use crate::{disk::*, project::*, scan::Scan};
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value as V};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -88,6 +88,7 @@ impl Project {
         let filename = match op {
             "create" => {
                 let d = &c["draft"];
+                draft_text(d)?;
                 let t = field(d, "title")?.trim();
                 safe(t)?;
                 let ext = match field(d, "kind")? {
@@ -190,6 +191,18 @@ impl Project {
             _ => return err("FORBIDDEN", "当前开发版本尚未开放此操作"),
         };
         safe(&filename)?;
+        if office_owner_name(&filename)
+            && match op {
+                "create" => c["draft"]["kind"] != "directory",
+                "rename" | "import" => src.as_ref().is_some_and(|p| p.is_file()),
+                _ => false,
+            }
+        {
+            return err(
+                "INVALID_ARGUMENT",
+                "Office 临时锁文件不收录，请选择原文档或使用其他名称",
+            );
+        }
         if parent.is_empty() {
             parent = field(c, "parentId")?.into()
         }
@@ -325,7 +338,7 @@ impl Project {
         check()?;
         let dest = &plan.to;
         let creating = matches!(op, "create" | "import");
-        let nid = if creating {
+        let mut nid = if creating {
             id()
         } else {
             field(c, "nodeId")?.to_string()
@@ -357,8 +370,12 @@ impl Project {
                     }
                     fs::create_dir(&d)?;
                     for item in fs::read_dir(&s)? {
-                        let child = item?.path();
+                        let item = item?;
+                        let child = item.path();
                         let n = name(&child)?;
+                        if office_owner_name(&n) && item.file_type()?.is_file() {
+                            continue;
+                        }
                         safe(&n)?;
                         normal(&child)?;
                         queue.push_back((child, d.join(n)));
@@ -447,12 +464,34 @@ impl Project {
                 )?;
                 }
                 if creating {
-                    add(&t, &nid, &parent, dest, mode)?;
+                    // A missing file still owns its name in the index. A normal
+                    // import must not insert a duplicate or discard its branch.
+                    let existing: Option<String> = if op == "import" && dest.is_file()
+                        && external.as_ref().and_then(|s| s.file_name()) == dest.file_name()
+                    {
+                        t.query_row(
+                            "SELECT id FROM nodes WHERE parent_id=? AND name_key=? AND kind!='directory'",
+                            params![parent, name(dest)?.to_uppercase()],
+                            |row| row.get(0),
+                        ).optional()?
+                    } else {
+                        None
+                    };
+                    if let Some(uid) = existing {
+                        Scan::reconcile_import(self, &uid, dest)?;
+                        nid = uid;
+                    } else {
+                        add(&t, &nid, &parent, dest, mode)?;
+                    }
                     if dest.is_dir() && mode == "full" {
                         let mut q = VecDeque::from([(nid.clone(), dest.clone())]);
                         while let Some((node, path)) = q.pop_front() {
                             for item in fs::read_dir(path)? {
-                                let p = item?.path();
+                                let item = item?;
+                                let p = item.path();
+                                if office_owner_name(&name(&p)?) && item.file_type()?.is_file() {
+                                    continue;
+                                }
                                 normal(&p)?;
                                 let child = id();
                                 add(&t, &child, &node, &p, "full")?;
@@ -544,19 +583,52 @@ impl Project {
         }
         if op == "indexMode" && field(c, "mode")? != "entryOnly" {
             let full = field(c, "mode")? == "full";
-            let mut queue = VecDeque::from([nid.clone()]);
-            let mut seen = std::collections::HashSet::new();
-            while let Some(uid) = queue.pop_front() {
-                if !seen.insert(uid.clone()) {
-                    return err("CYCLE", "节点存在循环");
-                }
-                let children = self.scan_one(&uid)?;
-                if full {
-                    queue.extend(children);
+            let mut scan = Scan::start(self, &nid)?;
+            while !scan.done() {
+                scan.batch(self, !full, |_| Ok(()))?;
+                if !full {
+                    break;
                 }
             }
         }
         Ok(nid)
+    }
+
+    pub fn recycle_dir(&self) -> R<PathBuf> {
+        let dir = self.root.join(".filemind-recycle");
+        if !normal(&dir)?.is_dir() || fs::canonicalize(&dir)? != dir {
+            return err("TRASH_UNAVAILABLE", "项目回收站目录不可用");
+        }
+        Ok(dir)
+    }
+
+    fn local_recycle(&self, item: &Path, base: &Path, job: &str, grouped: bool) -> R<()> {
+        // job is generated by the service, never a path supplied by the UI.
+        uuid::Uuid::parse_str(job).map_err(|_| invalid())?;
+        let bin = self.root.join(".filemind-recycle");
+        match fs::create_dir(&bin) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        let bucket = self.recycle_dir()?.join(job);
+        fs::create_dir(&bucket)?;
+        let relative = base.strip_prefix(&self.root).map_err(|_| invalid())?;
+        let mut parent = bucket.clone();
+        for part in relative.iter() {
+            parent.push(part);
+            fs::create_dir(&parent)?;
+        }
+        if fs::canonicalize(&parent)? != parent || self.recycle_dir()? != bin {
+            return err("OUTSIDE_ROOT", "项目回收站路径发生变化");
+        }
+        // A paired document and companion are already together in a directory.
+        // Preserve their original names, with no second copy of file contents.
+        let dest = if grouped {
+            parent.join("分支")
+        } else {
+            parent.join(name(item)?)
+        };
+        move_new(item, &dest)
     }
 
     fn apply_trash(
@@ -567,7 +639,11 @@ impl Project {
     ) -> R<String> {
         let c = &plan.input;
         let current = self.plan(c, None)?;
-        if current.stamp != plan.stamp || current.unindexed != plan.unindexed {
+        if current.stamp != plan.stamp
+            || current.unindexed != plan.unindexed
+            || current.source != plan.source
+            || current.paired != plan.paired
+        {
             return err("STALE_PLAN", "待删除内容已改变，请重新核对完整清单");
         }
         let uid = field(c, "nodeId")?.to_string();
@@ -580,10 +656,19 @@ impl Project {
             params![job, plan.output.to_string()],
         )?;
         let base = self.container(&parent)?.ok_or_else(invalid)?;
-        let stage = base.join(format!(".filemind-trash-{}", id()));
-        fs::create_dir(&stage)?;
-        let mut sources = vec![plan.source.as_ref().ok_or_else(invalid)?.clone()];
+        let original = plan.source.as_ref().ok_or_else(invalid)?;
+        let grouped = plan.paired.is_some();
+        // Recycle single items by their actual name so Explorer can restore
+        // them directly. Only a document plus its companion needs grouping.
+        let stage = if grouped {
+            base.join(format!(".filemind-trash-{job}"))
+        } else {
+            original.clone()
+        };
+        let mut sources = Vec::new();
         if let Some((companion, _)) = &plan.paired {
+            fs::create_dir(&stage)?;
+            sources.push(original.clone());
             sources.push(companion.clone());
         }
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -592,7 +677,11 @@ impl Project {
             for (from, to) in moved.drain(..).rev() {
                 ok &= move_new(&from, &to).is_ok();
             }
-            ok &= fs::remove_dir(&stage).is_ok();
+            if grouped {
+                ok &= fs::remove_dir(&stage).is_ok();
+            } else {
+                ok &= stage.try_exists().unwrap_or(false);
+            }
             ok
         };
         for source in sources {
@@ -610,7 +699,18 @@ impl Project {
             }
             moved.push((target, source));
         }
-        if let Err(error) = recycle(&stage) {
+        let recycled = key(&stage).and_then(|expected| {
+            recycle(&stage).or_else(|error| {
+                if error.0 != "TRASH_UNAVAILABLE"
+                    || c["allowProjectBin"] != true
+                    || key(&stage).ok().as_ref() != Some(&expected)
+                {
+                    return Err(error);
+                }
+                self.local_recycle(&stage, &base, job, grouped)
+            })
+        });
+        if let Err(error) = recycled {
             let restored = rollback(&mut moved);
             self.db.execute(
                 "UPDATE operations SET phase=? WHERE id=?",
@@ -649,6 +749,7 @@ impl Project {
             let parents = pending.iter().cloned().collect::<HashMap<_, _>>();
             let mut removed = 0;
             while let Some(id) = leaves.pop_front() {
+                t.execute("DELETE FROM issues WHERE node_id=?", [&id])?;
                 t.execute("DELETE FROM nodes WHERE id=?", [&id])?;
                 removed += 1;
                 if let Some(Some(parent)) = parents.get(&id) {
@@ -675,7 +776,7 @@ impl Project {
                 [job],
             );
             let _ = self.db.execute(
-                "INSERT INTO issues VALUES(?,NULL,'project','interrupted',?, '[]')",
+                "INSERT INTO issues(id,node_id,part,reason,message,paths_json) VALUES(?,NULL,'project','interrupted',?, '[]')",
                 params![
                     id(),
                     "目标已进入回收站，但索引更新失败。请核对索引并恢复对应节点关系"
@@ -747,6 +848,179 @@ mod tests {
             project,
             json!({"op":"create","parentId":parent,"draft":draft,"conflict":"fail"}),
         )
+    }
+
+    #[test]
+    fn create_text_writes_body_newlines_and_empty_body() {
+        let fixture = fixture();
+        let p = &fixture.project;
+        let body = "第一行：中文与 🦀\r\n第二行\n第三行，尾部保留\r\n";
+        let input = json!({"op":"create","parentId":p.rid,"draft":{"kind":"text","title":"带正文","text":body},"conflict":"fail"});
+        let plan = p.plan(&input, None).unwrap();
+        assert!(!plan.to.try_exists().unwrap());
+        let with_body = p.apply(&plan, &id(), |_, _, _| Ok(())).unwrap();
+        let body_path = p.path(&with_body).unwrap();
+        assert_eq!(body_path.file_name().unwrap().to_str().unwrap(), "带正文.txt");
+        assert_eq!(fs::read(&body_path).unwrap(), body.as_bytes());
+        assert_eq!(read(&body_path).unwrap().0["content"]["text"], body);
+
+        let legacy = create(p, &p.rid, json!({"kind":"text","title":"旧调用"}));
+        assert_eq!(fs::read(p.path(&legacy).unwrap()).unwrap(), b"");
+        let empty = create(p, &p.rid, json!({"kind":"text","title":"空正文","text":""}));
+        let empty_path = p.path(&empty).unwrap();
+        assert_eq!(fs::read(&empty_path).unwrap(), b"");
+        assert_eq!(read(&empty_path).unwrap().0["content"]["text"], "");
+
+        let staging = tempfile::Builder::new()
+            .prefix(".filemind-stage-test-")
+            .tempdir_in(&fixture.root)
+            .unwrap();
+        let staged_item = staging.path().join("item");
+        crate::disk::create(
+            &staged_item,
+            &json!({"kind":"text","title":"暂存","text":body}),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&staged_item).unwrap(), body.as_bytes());
+        drop(staging);
+
+        let leftover = fs::read_dir(&fixture.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".filemind-stage-"))
+            .collect::<Vec<_>>();
+        assert!(leftover.is_empty(), "{leftover:?}");
+    }
+
+    #[test]
+    fn create_text_validates_utf8_limit_and_rejects_text_on_other_kinds() {
+        let fixture = fixture();
+        let p = &fixture.project;
+
+        let exact = format!("{}{}", "中".repeat(699_050), "ab");
+        assert_eq!(exact.len(), 2097152);
+        let exact_plan = p
+            .plan(
+                &json!({"op":"create","parentId":p.rid,"draft":{"kind":"text","title":"上限正文","text":exact},"conflict":"fail"}),
+                None,
+            )
+            .unwrap();
+        p.apply(&exact_plan, &id(), |_, _, _| Ok(())).unwrap();
+        assert_eq!(fs::read(&exact_plan.to).unwrap(), exact.as_bytes());
+
+        let over = format!("{exact}c");
+        let over_input = json!({"op":"create","parentId":p.rid,"draft":{"kind":"text","title":"超限正文","text":over},"conflict":"fail"});
+        assert!(matches!(
+            p.plan(&over_input, None),
+            Err(Fault("UNSUPPORTED_CONTENT", _))
+        ));
+        let over_direct = fixture.root.join("超限直写.txt");
+        assert!(matches!(
+            crate::disk::create(
+                &over_direct,
+                &json!({"kind":"text","title":"超限正文","text":over}),
+            ),
+            Err(Fault("UNSUPPORTED_CONTENT", _))
+        ));
+        assert!(!over_direct.exists());
+
+        for draft in [
+            json!({"kind":"text","title":"空值正文","text":null}),
+            json!({"kind":"text","title":"数字正文","text":1}),
+            json!({"kind":"directory","title":"目录带正文","text":"x"}),
+            json!({"kind":"directory","title":"目录带空正文","text":null}),
+            json!({"kind":"url","title":"网址带正文","url":"https://example.com","text":"x"}),
+            json!({"kind":"docx","title":"文档带正文","text":"x"}),
+            json!({"kind":"xlsx","title":"表格带正文","text":"x"}),
+            json!({"kind":"pptx","title":"演示带正文","text":"x"}),
+        ] {
+            let input = json!({"op":"create","parentId":p.rid,"draft":draft.clone(),"conflict":"fail"});
+            assert!(matches!(
+                p.plan(&input, None),
+                Err(Fault("INVALID_ARGUMENT", _))
+            ));
+            let target = fixture.root.join(format!("未落盘-{}", id()));
+            assert!(matches!(
+                crate::disk::create(&target, &draft),
+                Err(Fault("INVALID_ARGUMENT", _))
+            ));
+            assert!(!target.exists());
+        }
+    }
+
+    #[test]
+    fn text_save_checks_external_changes_before_persisting() {
+        let fixture = fixture();
+        let p = &fixture.project;
+        let note = create(p, &p.rid, json!({"kind":"text","title":"冲突保护","text":"初始正文"}));
+        let path = p.path(&note).unwrap();
+        let loaded = read(&path).unwrap().0;
+        let local_draft = json!({"kind":"text","text":"本地未保存草稿"});
+
+        fs::write(&path, "外部原地修改").unwrap();
+        let in_place = p.write_content(
+            &note,
+            &json!({
+                "expectedVersion": p.get(&note).unwrap()["version"],
+                "contentVersion": loaded["contentVersion"],
+                "content": local_draft.clone(),
+            }),
+        );
+        assert!(matches!(in_place, Err(Fault("CONTENT_CHANGED", _))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "外部原地修改");
+
+        let external_version = read(&path).unwrap().0["contentVersion"].clone();
+        let wrong_kind = crate::disk::save(
+            &path,
+            &json!({"contentVersion":external_version,"content":{"kind":"url","url":"https://example.com"}}),
+        );
+        assert!(matches!(wrong_kind, Err(Fault("INVALID_ARGUMENT", _))));
+
+        let token_before_replace = read(&path).unwrap().0["contentVersion"].clone();
+        let replacement = fixture.root.join("外部替换.tmp");
+        fs::write(&replacement, "外部替换内容").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let replaced = crate::disk::save(
+            &path,
+            &json!({"contentVersion":token_before_replace,"content":local_draft.clone()}),
+        );
+        assert!(matches!(replaced, Err(Fault("CONTENT_CHANGED", _))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "外部替换内容");
+
+        let node_version = p.get(&note).unwrap()["version"].clone();
+        let via_project = p.write_content(
+            &note,
+            &json!({"expectedVersion":node_version,"contentVersion":token_before_replace,"content":local_draft}),
+        );
+        assert!(matches!(via_project, Err(Fault("SOURCE_CHANGED", _))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "外部替换内容");
+    }
+
+    #[test]
+    fn folder_import_skips_office_owner_files_without_touching_source() {
+        let fixture = fixture();
+        let p = &fixture.project;
+        let src = fixture._temp.path().join("资料");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("报告.docx"), b"report").unwrap();
+        fs::write(src.join("~$报告.docx"), b"lock").unwrap();
+        fs::create_dir(src.join("~$目录.xlsx")).unwrap();
+        let change = json!({"op":"import","conflict":"fail","indexMode":"full","parentId":p.rid});
+        assert!(matches!(
+            p.plan(&change, Some(src.join("~$报告.docx"))),
+            Err(Fault("INVALID_ARGUMENT", _))
+        ));
+        let plan = p.plan(&change, Some(src.clone())).unwrap();
+        p.apply(&plan, &id(), |_, _, _| Ok(())).unwrap();
+        let dest = fixture.root.join("资料");
+        assert_eq!(fs::read(src.join("~$报告.docx")).unwrap(), b"lock");
+        assert!(!dest.join("~$报告.docx").exists());
+        assert_eq!(fs::read(dest.join("报告.docx")).unwrap(), b"report");
+        assert!(dest.join("~$目录.xlsx").is_dir());
+        let count: i64 =
+            p.db.query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(count, 4);
     }
 
     #[test]
@@ -843,10 +1117,157 @@ mod tests {
             p.path(&p.rid).unwrap().join("外部名称.txt"),
         )
         .unwrap();
-        p.scan_one(&p.rid).unwrap();
+        Scan::start(p, &p.rid)
+            .unwrap()
+            .batch(p, true, |_| Ok(()))
+            .unwrap();
         let changed = p.get(&text).unwrap();
         assert_eq!(changed["name"], "外部名称.txt");
         assert_eq!(changed["title"], "自定义标题");
+    }
+
+    #[test]
+    fn copied_pdf_recovers_the_original_branch_and_legacy_replacement_warning() {
+        let Fixture { _temp, root, project: p } = fixture();
+        let pdf = root.join("高数.pdf");
+        fs::write(&pdf, b"original").unwrap();
+        Scan::start(&p, &p.rid).unwrap().batch(&p, false, |_| Ok(())).unwrap();
+        let uid: String = p.db.query_row(
+            "SELECT id FROM nodes WHERE name='高数.pdf'", [], |r| r.get(0),
+        ).unwrap();
+        let child = create(&p, &uid, json!({"kind":"text","title":"章节笔记"}));
+        let note = p.path(&child).unwrap();
+        let companion = p.container(&uid).unwrap().unwrap();
+        p.db.execute("UPDATE nodes SET custom_title='数学教材' WHERE id=?", [&uid]).unwrap();
+        let source = _temp.path().join("source.pdf");
+        fs::write(&source, b"new copy").unwrap();
+        let watch = || {
+            let mut scan = Scan::changes(&p, &HashSet::from([p.root.clone()])).unwrap();
+            while !scan.done() {
+                scan.batch(&p, false, |_| Ok(())).unwrap();
+            }
+        };
+        fs::remove_file(&pdf).unwrap();
+        watch();
+        assert_eq!(p.get(&uid).unwrap()["state"], "missing");
+        fs::copy(&source, &pdf).unwrap();
+        watch();
+        let check = |p: &Project| {
+            let node = p.get(&uid).unwrap();
+            assert_eq!(node["state"], "ok");
+            assert_eq!(node["title"], "数学教材");
+            assert_eq!(node["childCount"], 1);
+            assert_eq!(p.get(&child).unwrap()["parentId"], uid);
+            assert_eq!(p.container(&uid).unwrap().unwrap(), companion);
+            assert_eq!(p.path(&child).unwrap(), note);
+            assert_eq!(fs::read(p.path(&uid).unwrap()).unwrap(), b"new copy");
+            assert_eq!(p.db.query_row("SELECT count(*) FROM issues", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        };
+        check(&p);
+        let revision = p.rev().unwrap();
+        watch();
+        assert_eq!(p.rev().unwrap(), revision);
+
+        // The in-app import must also reuse the branch, without overwriting
+        // an existing file if the user imports a second time.
+        fs::remove_file(&pdf).unwrap();
+        watch();
+        let input = json!({"op":"import","parentId":p.rid,"indexMode":"full","conflict":"fail"});
+        let same_name = _temp.path().join("高数.pdf");
+        fs::copy(&source, &same_name).unwrap();
+        let plan = p.plan(&input, Some(same_name.clone())).unwrap();
+        assert_eq!(p.apply(&plan, &id(), |_, _, _| Ok(())).unwrap(), uid);
+        check(&p);
+        assert!(matches!(p.plan(&input, Some(same_name)), Err(Fault("NAME_CONFLICT", _))));
+
+        // Existing installations may already have stored the old, conflicting key.
+        p.db.execute("UPDATE nodes SET file_key='old-file',state='conflict' WHERE id=?", [&uid]).unwrap();
+        p.db.execute("INSERT INTO issues(id,node_id,part,reason,message,paths_json)
+            VALUES('old-alert',?,'self','replaced','身份已变化','[]')", [&uid]).unwrap();
+        drop(p);
+        let (reopened, mut scan) = Project::open_with_scan(&root, false).unwrap();
+        while !scan.done() {
+            scan.batch(&reopened, false, |_| Ok(())).unwrap();
+        }
+        check(&reopened);
+    }
+
+    #[test]
+    fn file_replacement_keeps_node_title_and_companion_on_refresh_and_immediate_open() {
+        let fixture = fixture();
+        let p = &fixture.project;
+        for kind in ["docx", "xlsx", "pptx", "text"] {
+            let uid = create(p, &p.rid, json!({"kind":kind,"title":"业务报表"}));
+            let child = create(p, &uid, json!({"kind":"text","title":"注释"}));
+            let note = p.path(&child).unwrap();
+            p.db.execute(
+                "UPDATE nodes SET custom_title='保留此标题' WHERE id=?",
+                [&uid],
+            )
+            .unwrap();
+            let path = p.path(&uid).unwrap();
+            let old_trash = p.plan(&json!({"op":"trash","nodeId":uid}), None).unwrap();
+            for method in ["open", "refresh", "watch"] {
+                let replacement = fixture.root.join("saving.tmp");
+                fs::write(&replacement, method).unwrap();
+                fs::rename(&replacement, &path).unwrap();
+                assert!(matches!(p.path(&uid), Err(Fault("SOURCE_CHANGED", _))));
+                match method {
+                    "open" => assert_eq!(p.open_path(&uid).unwrap(), path),
+                    "refresh" => {
+                        Scan::refresh(p, &uid)
+                            .unwrap()
+                            .batch(p, false, |_| Ok(()))
+                            .unwrap();
+                    }
+                    _ => {
+                        Scan::changes(p, &HashSet::from([p.root.clone()]))
+                            .unwrap()
+                            .batch(p, false, |_| Ok(()))
+                            .unwrap();
+                    }
+                }
+                assert_eq!(fs::read_to_string(p.path(&uid).unwrap()).unwrap(), method);
+                assert_eq!(p.get(&uid).unwrap()["title"], "保留此标题");
+                assert_eq!(p.get(&uid).unwrap()["state"], "ok");
+                assert_eq!(p.path(&child).unwrap(), note);
+            }
+            assert!(matches!(
+                p.apply(&old_trash, &id(), |_, _, _| Ok(())),
+                Err(Fault("STALE_PLAN", _))
+            ));
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
+    fn recycle_keeps_companions_and_removes_index_entries() {
+        let fixture = fixture();
+        let p = &fixture.project;
+        let doc = create(p, &p.rid, json!({"kind":"docx","title":"回收测试"}));
+        let note = create(p, &doc, json!({"kind":"text","title":"注释"}));
+        let original = p.path(&doc).unwrap();
+        let child = p.path(&note).unwrap();
+        let plan = p
+            .plan(
+                &json!({"op":"trash","nodeId":doc,"allowProjectBin":true}),
+                None,
+            )
+            .unwrap();
+        let job = id();
+        p.apply(&plan, &job, |_, _, _| Ok(())).unwrap();
+        assert!(!original.exists() && !child.exists());
+        assert!(p.get(&doc).is_err() && p.get(&note).is_err());
+        if let Ok(bin) = p.recycle_dir() {
+            let bundle = bin.join(job).join("分支");
+            assert!(bundle.join("回收测试.docx").is_file());
+            assert!(bundle.join("回收测试.docx.files/注释.txt").is_file());
+        }
+        Scan::start(p, &p.rid)
+            .unwrap()
+            .batch(p, true, |_| Ok(()))
+            .unwrap();
+        assert_eq!(p.get(&p.rid).unwrap()["childCount"], 0);
     }
 
     #[test]

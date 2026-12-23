@@ -40,6 +40,8 @@ CREATE UNIQUE INDEX one_root ON nodes((1)) WHERE parent_id IS NULL;
 CREATE UNIQUE INDEX sibling_names ON nodes(parent_id,name_key);
 CREATE UNIQUE INDEX owner_per_container ON nodes(parent_id,container_key) WHERE container_key IS NOT NULL;
 CREATE INDEX child_order ON nodes(parent_id,sort_key,id);
+-- 旧版可能把 Office 锁文件写入索引。新版本打开项目时只需检查极少数候选项。
+CREATE INDEX owner_file_candidates ON nodes(name_key) WHERE name_key GLOB '~$*';
 -- 多个路径可以指向一个文件。身份索引不能加 UNIQUE。
 CREATE INDEX file_identity ON nodes(file_key) WHERE file_key IS NOT NULL;
 CREATE INDEX container_identity ON nodes(container_file_key) WHERE container_file_key IS NOT NULL;
@@ -118,7 +120,8 @@ CREATE TABLE issues (
   part TEXT NOT NULL CHECK(part IN ('self','container','project')),
   reason TEXT NOT NULL CHECK(reason IN ('missing','ambiguous','replaced','inaccessible','interrupted','invalidIndex')),
   message TEXT NOT NULL,
-  paths_json TEXT NOT NULL CHECK(json_valid(paths_json) AND json_type(paths_json)='array')
+  paths_json TEXT NOT NULL CHECK(json_valid(paths_json) AND json_type(paths_json)='array'),
+  ignored INTEGER NOT NULL DEFAULT 0 CHECK (ignored IN (0,1))
 ) STRICT;
 CREATE INDEX issue_nodes ON issues(node_id);
 COMMIT;

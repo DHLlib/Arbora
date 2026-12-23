@@ -1,23 +1,459 @@
 <script setup lang="ts">
-import {onMounted,onUnmounted,ref,watch,nextTick} from 'vue'
-import {Minus,Plus,Scan,ChevronRight} from 'lucide-vue-next'
+import {onMounted,onUnmounted,ref,watch,nextTick,reactive,computed,shallowRef} from 'vue'
+import {Minus,Plus,Scan,ChevronRight,File,Folder,X,LocateFixed,ChevronDown,LoaderCircle} from 'lucide-vue-next'
 import {useMind} from './store'
-import {layout,type Box} from './layout'
-import type {NodeView} from '../contracts/v1/ipc'
+import TextCard from './TextCard.vue'
+import {layout,placeholderId,type Box} from './layout'
+import {kinds} from './nodeKinds'
+import type {NodeView,Source,Draft,IndexMode} from '../contracts/v1/ipc'
+import {placeCards,cardWidth,cardHeight,defaultDraftTitle,httpUrl,isTextDraft,restoreTextDrafts,type TextDraft,type Point,type Card,type StagedDraft} from './staging'
 const store=useMind()
-const emit=defineEmits<{open:[NodeView],add:[NodeView],move:[NodeView,NodeView]}>()
+defineProps<{connecting:string}>()
+const emit=defineEmits<{open:[NodeView],move:[NodeView,NodeView],connect:[NodeView,Source,IndexMode],menu:[NodeView|undefined,number,number]}>()
 const canvas=ref<HTMLCanvasElement>(),scale=ref(1),hover=ref(''),dragging=ref(false)
-let tx=0,ty=0,width=0,height=0,boxes:Box[]=[],start:{x:number;y:number;bx:number;by:number;box?:Box}|null=null
+const view=reactive({x:0,y:0})
+const cards=ref<Card[]>([])
+const textCard=ref<InstanceType<typeof TextCard>>()
+const note=ref<{node?:NodeView; draft?:TextDraft; parent?:NodeView; anchor:Point}>()
+const noteBox=shallowRef<Box>()
+const viewport=reactive({width:0,height:0})
+const draftKey='filemind.text-drafts.v1.'+store.project!.projectId
+const localStatus=ref<'saving'|'saved'|'error'>('saved')
+let persistTimer=0,clickTimer=0,storageBlocked=false
+try { cards.value=restoreTextDrafts(localStorage.getItem(draftKey)) }
+catch { storageBlocked=true; localStatus.value='error'; store.say('本地草稿无法读取，已保留原始数据') }
+function flushDrafts(){
+ window.clearTimeout(persistTimer)
+ if(storageBlocked)return false
+ try {
+   const saved=cards.value.filter(isTextDraft)
+   if(saved.length)localStorage.setItem(draftKey,JSON.stringify(saved))
+   else localStorage.removeItem(draftKey)
+   localStatus.value='saved'
+   return true
+ } catch {
+   localStatus.value='error'
+   store.say('本机暂存空间不足，请先连线创建文件或复制正文')
+   return false
+ }
+}
+function editDraft(name:string,text:string){
+ const draft=note.value?.draft
+ if(!draft)return
+ draft.title=name;draft.text=text
+ if(storageBlocked)return
+ localStatus.value='saving'
+ window.clearTimeout(persistTimer)
+ persistTimer=window.setTimeout(flushDrafts,250)
+}
+function prepareClose(){
+ if(busy.value)return false
+ if(textCard.value?.dirty&&!window.confirm('文本修改尚未保存，确定放弃修改吗？'))return false
+ return flushDrafts()||!cards.value.some(isTextDraft)||window.confirm('本地暂存失败，确定放弃未保存的草稿吗？')
+}
+const linkedDraft=ref<StagedDraft>()
+const urlOnly=ref(false)
+const creatingCards=reactive(new Set<string>())
+const line=ref<{path:string;target?:string}>()
+const now=ref(Date.now())
+let expiryTimer=0,cycle=0
+let width=0,height=0,boxes:Box[]=[]
+let boxById=new Map<string,Box>()
+let start:(Point & {pointer:number; origin:Point; box?:Box; handle?:boolean; card?:Card})|undefined
+const screen=(p:Point)=>({x:view.x+p.x*scale.value,y:view.y+p.y*scale.value})
+const world=(p:Point)=>({x:(p.x-view.x)/scale.value,y:(p.y-view.y)/scale.value})
+const draftParent=ref(''), draftKind=ref<Draft['kind']>('directory')
+const draftBox=shallowRef<Box>()
+const draftPoint=computed(()=>draftBox.value && screen(draftBox.value))
+const kindFor=(id:Draft['kind'])=>kinds.find(k=>k.id===id)!
+const draftType=computed(()=>kindFor(draftKind.value))
+const editing=computed(()=>!!draftParent.value)
+const blocking=computed(()=>editing.value || !!note.value?.node || creatingCards.size>0)
+const busy=computed(()=>saving.value || !!textCard.value?.saving || creatingCards.size>0)
+const nameInput=ref<HTMLInputElement>(),urlInput=ref<HTMLInputElement>()
+const title=ref(''),address=ref(''),problem=ref(''),saving=ref(false)
+const editorWidth=318
+const noteWidth=()=>Math.min(368,Math.max(1,width-32))
+const noteHeight=248
+const notePosition=computed(()=>{
+ const n=note.value
+ if(!n)return
+ const b=n.node?noteBox.value:n.parent?draftBox.value:undefined
+ const p=screen(b??n.draft??n.anchor)
+ if(n.node&&b){
+   // Use the same box as the branches and hit test, including intermediate frames.
+   const w=b.w*scale.value,h=b.h*scale.value
+   return {left:p.x+'px',top:(p.y-h/2)+'px',width:w+'px',height:h+'px',
+     '--branch':colors[b.color],'--detail':Math.min(1,Math.max(0,(h-70)/120))}
+ }
+ const left=Math.max(16,Math.min(viewport.width-384,p.x-(b?0:184)))
+ const top=Math.max(62,Math.min(viewport.height-310,p.y-124))
+ return {left:left+'px',top:top+'px','--origin':Math.min(368,Math.max(0,p.x-left+(n.node?50:0)))+'px '+Math.min(248,Math.max(0,p.y-top))+'px'}
+})
+function newText(point:Point,name='未命名文本',text=''){
+ const card=reactive<TextDraft>({...point,id:crypto.randomUUID(),type:'draft',kind:'text',title:name,text})
+ cards.value.push(card)
+ flushDrafts()
+ return card
+}
+function showDraft(draft:TextDraft,parent?:NodeView){
+ note.value={draft,parent,anchor:{x:draft.x,y:draft.y}}
+ if(parent){
+   draftKind.value='text'
+   draftParent.value=parent.nodeId
+   void nextTick(()=>{if(draftPoint.value)reveal(draftPoint.value,368)})
+ }
+}
+function closeNote(force=false){
+ if(!force&&textCard.value?.saving)return
+ const current=note.value
+ if(!current)return
+ if(current.draft)flushDrafts()
+ note.value=undefined
+ noteBox.value=undefined
+ draftParent.value=''
+ linkedDraft.value=undefined
+ urlOnly.value=false
+}
+function recoverNote(name:string,text:string){
+ const n=note.value
+ if(!n?.node)return
+ const [point]=freePositions(screen(n.anchor),1)
+ const card=newText(point,name,text)
+ if(localStatus.value==='error'){cards.value=cards.value.filter(c=>c.id!==card.id);return}
+ closeNote()
+ store.say('修改已保留为暂存文本，原文件未被覆盖')
+}
+async function noteCreated(id?:string){
+ const draft=note.value?.draft
+ if(draft)removeCard(draft.id)
+ closeNote(true)
+ await nextTick()
+ const b=id&&boxById.get(id)
+ if(b)reveal(screen(b),b.w*scale.value)
+}
+function openNote(box:Box){
+ noteBox.value=box
+ note.value={node:box.node,anchor:{x:box.x,y:box.y}}
+}
+function cancelClick(){window.clearTimeout(clickTimer);clickTimer=0}
+
+function reveal(point:Point,w:number){
+ const dx=Math.min(width-w-24,Math.max(24,point.x))-point.x
+ const dy=Math.min(height-115,Math.max(115,point.y))-point.y
+ if(dx||dy){view.x+=dx;view.y+=dy;paint()}
+}
+function findNode(id:string){
+ if(!store.project||!id||id===placeholderId)return
+ if(store.project.root.nodeId===id)return store.project.root
+ for(const list of Object.values(store.children)){
+  const found=list.find(n=>n.nodeId===id)
+  if(found)return found
+ }
+}
+function parentProblem(node?:NodeView){
+ if(!store.project||!node||node.nodeId===placeholderId)return '父节点无效，请重新选择父节点'
+ const current=findNode(node.nodeId)
+ if(!current)return '父节点已不存在，请重新选择父节点'
+ if(current.state!=='ok'||current.indexMode==='entryOnly')return '请先核对该节点，或在节点详情中更改索引方式'
+ return ''
+}
+const errorMessage=(error:any)=>error?.code==='NAME_CONFLICT'?'名称已存在，请换一个名称':error?.message??'无法创建，请检查名称'
+type CreateResult={created?:NodeView;error?:any;failed?:boolean;stale?:boolean}
+async function commitCreate(parentId:string,draft:Draft):Promise<CreateResult>{
+ const session=store.session.sessionId
+ try{
+  const plan=await store.plan({op:'create',parentId,draft,conflict:'fail'})
+  if(session!==store.session.sessionId)return {stale:true}
+  const created=await store.commit(plan)
+  if(session!==store.session.sessionId)return {stale:true}
+  return {created}
+ }catch(error){
+  return session===store.session.sessionId?{failed:true,error}:{stale:true}
+ }
+}
+function openLinkedEditor(node:NodeView,card:StagedDraft,options:{title:string;url?:string;problem?:string;onlyUrl?:boolean;focusUrl?:boolean}){
+ const name=options.title,url=options.url??'',message=options.problem??'',only=options.onlyUrl??false,focusUrl=options.focusUrl??only
+ linkedDraft.value=card
+ draftKind.value=card.kind
+ title.value=name
+ address.value=url
+ problem.value=message
+ urlOnly.value=only
+ draftParent.value=node.nodeId
+ void nextTick(()=>{
+  if(!draftPoint.value)return
+  reveal(draftPoint.value,editorWidth)
+  const field=focusUrl?urlInput.value:nameInput.value
+  field?.focus({preventScroll:true})
+  if(!focusUrl&&message)nameInput.value?.select()
+ })
+}
+async function createStagedNonText(node:NodeView,card:StagedDraft,kind:Exclude<Draft['kind'],'text'|'url'>){
+ creatingCards.add(card.id)
+ try{
+  const draft:Draft={kind,title:defaultDraftTitle(kind)}
+  const result=await commitCreate(node.nodeId,draft)
+  if(result.stale)return
+  if(result.failed){
+   openLinkedEditor(node,card,{title:draft.title,problem:errorMessage(result.error)})
+   return
+  }
+  removeCard(card.id)
+  await nextTick()
+  const b=result.created&&boxById.get(result.created.nodeId)
+  if(b)reveal(screen(b),b.w*scale.value)
+ }finally{creatingCards.delete(card.id)}
+}
+async function beginStagedCreate(node:NodeView,card:StagedDraft){
+ if(card.type!=='draft'||!cards.value.some(c=>c.id===card.id)||creatingCards.has(card.id))return
+ if(blocking.value||busy.value||note.value?.parent){nameInput.value?.focus();return}
+ const issue=parentProblem(node)
+ if(issue){store.say(issue);return}
+ if(note.value&&note.value.draft?.id!==card.id)closeNote()
+ const parent=findNode(node.nodeId)!
+ store.selectedId=parent.nodeId
+ if(card.kind==='url'){
+  openLinkedEditor(parent,card,{title:defaultDraftTitle('url'),onlyUrl:true})
+  return
+ }
+ if(isTextDraft(card)){
+  creatingCards.add(card.id)
+  const session=store.session.sessionId
+  try{
+   showDraft(card,parent)
+   flushDrafts()
+   await nextTick()
+   if(session!==store.session.sessionId)return
+   if(note.value?.draft?.id!==card.id||!textCard.value||parentProblem(parent)){
+    if(note.value?.draft?.id===card.id)closeNote()
+    store.say('父节点已不可用，草稿已保留在暂存区')
+    return
+   }
+   await textCard.value.save()
+  }finally{creatingCards.delete(card.id)}
+  return
+ }
+ await createStagedNonText(parent,card,card.kind)
+}
+async function beginCreate(node:NodeView,kind:Draft['kind']='directory',card?:StagedDraft){
+ cancelClick()
+ if(card){await beginStagedCreate(node,card);return}
+ if(blocking.value||busy.value){nameInput.value?.focus();return}
+ const issue=parentProblem(node)
+ if(issue){store.say(issue);return}
+ const parent=findNode(node.nodeId)!
+ store.selectedId=parent.nodeId
+ if(kind==='text'){
+  const box=boxById.get(parent.nodeId)
+  const [point]=freePositions(box?screen({x:box.x+box.w+215,y:box.y}):{x:width*.65,y:height/2},1)
+  showDraft(newText(point),parent)
+  return
+ }
+ if(note.value)closeNote()
+ linkedDraft.value=undefined
+ urlOnly.value=false
+ title.value=address.value=problem.value=''
+ draftKind.value=kind
+ draftParent.value=parent.nodeId
+ await nextTick()
+ if(draftPoint.value)reveal(draftPoint.value,editorWidth)
+ nameInput.value?.focus({preventScroll:true})
+}
+function discard(){
+ if(busy.value)return
+ if(note.value){textCard.value?.minimize();return}
+ draftParent.value=''
+ linkedDraft.value=undefined
+ urlOnly.value=false
+ problem.value=''
+}
+function showProblem(message:string,field=nameInput){
+ problem.value=message
+ void nextTick(()=>field.value?.focus({preventScroll:true}))
+}
+async function finish(){
+ if(!editing.value||saving.value||textCard.value?.saving)return
+ const card=linkedDraft.value,kind=draftKind.value,ext=draftType.value.ext
+ if(card&&!cards.value.some(c=>c.id===card.id)){discard();return}
+ let name=title.value.trim()
+ if(!name){
+  if(kind==='url'&&urlOnly.value)name=defaultDraftTitle('url')
+  else if(card)return showProblem('请输入名称')
+  else {discard();return}
+ }
+ if(ext&&name.toLowerCase().endsWith(ext))name=name.slice(0,-ext.length).trim()
+ if(!name)return showProblem('请输入文件名')
+ let draft:Draft
+ if(kind==='url'){
+  const url=httpUrl(address.value)
+  if(!url)return showProblem('请输入完整的 http 或 https 网址',urlInput)
+  draft={kind,title:name,url}
+ }else draft={kind,title:name}
+ const parentId=draftParent.value,issue=parentProblem(findNode(parentId))
+ if(issue){discard();store.say(issue);return}
+ saving.value=true
+ try{
+  const result=await commitCreate(parentId,draft)
+  if(result.stale)return
+  if(result.failed){
+   if(card&&kind==='url'&&urlOnly.value&&result.error?.code==='NAME_CONFLICT'){
+    urlOnly.value=false
+    title.value=name
+    showProblem(errorMessage(result.error),nameInput)
+   }else showProblem(errorMessage(result.error),urlOnly.value?urlInput:nameInput)
+   return
+  }
+  if(card)removeCard(card.id)
+  linkedDraft.value=undefined
+  draftParent.value=''
+  urlOnly.value=false
+  problem.value=''
+  await nextTick()
+  const b=result.created&&boxById.get(result.created.nodeId)
+  if(b)reveal(screen(b),b.w*scale.value)
+ }finally{saving.value=false}
+}
+function enter(e:KeyboardEvent){
+ if(e.isComposing||e.keyCode===229)return
+ e.preventDefault()
+ if(!linkedDraft.value&&e.target===nameInput.value&&draftKind.value==='url'&&!address.value.trim()){
+  urlInput.value?.focus()
+ }else void finish()
+}
+function switchKind(){
+ problem.value=''
+ if(draftKind.value==='text'&&store.selected){
+   const [point]=freePositions(draftPoint.value??{x:width*.65,y:height/2},1)
+   showDraft(newText(point,title.value||'未命名文本'),store.selected)
+   return
+ }
+ void nextTick(()=>nameInput.value?.focus())
+}
+const positioned=computed(()=>cards.value.map(card=>({card,...screen(card)})))
+const expired=(s:Source)=>Date.parse(s.expiresAt)<=now.value
+function updateExpiry(){
+ clearTimeout(expiryTimer)
+ now.value=Date.now()
+ const next=cards.value.reduce((min,c)=>c.type==='draft'||expired(c.source)?min:Math.min(min,Date.parse(c.source.expiresAt)),Infinity)
+ if(Number.isFinite(next))expiryTimer=window.setTimeout(updateExpiry,next-now.value+1)
+}
+function removeCard(id:string){
+ const saved=cards.value.some(c=>c.id===id&&isTextDraft(c))
+ cards.value=cards.value.filter(c=>c.id!==id)
+ if(saved)flushDrafts()
+ updateExpiry()
+ return cards.value.length
+}
+function dismissCard(card:Card){
+ if(busy.value||creatingCards.has(card.id))return
+ if(isTextDraft(card)&&(card.text||card.title!=='未命名文本')&&!window.confirm('删除这份暂存文本吗？'))return
+ removeCard(card.id)
+}
+function freePositions(anchor:Point,count:number){
+ return placeCards(anchor,width,height,count,positioned.value,boxes.map(b=>({
+   ...screen(b),w:b.w*scale.value,h:b.h*scale.value,
+ }))).map(world)
+}
+function stageDraft(kind:Draft['kind'],client:Point){
+ const rect=canvas.value!.getBoundingClientRect()
+ const [point]=freePositions({x:client.x-rect.left,y:client.y-rect.top},1)
+ cycle=cards.value.length
+ if(kind==='text'){showDraft(newText(point));return}
+ cards.value.push({...point,id:crypto.randomUUID(),type:'draft',kind})
+}
+function stage(sources:Source[],position?:Point){
+ const rect=canvas.value!.getBoundingClientRect()
+ const anchor=position?{x:position.x/devicePixelRatio-rect.left,y:position.y/devicePixelRatio-rect.top}:{x:width*.7,y:height/2}
+ // Re-dropping a source refreshes its access token without duplicating it.
+ const unique=new Map(sources.map(s=>[s.displayPath,s]))
+ cards.value=cards.value.filter(c=>c.type==='draft'||!unique.has(c.source.displayPath))
+ const points=freePositions(anchor,unique.size)
+ cycle=cards.value.length
+ cards.value.push(...Array.from(unique.values(),(source,i):Card=>({id:source.sourceId,type:'source',source,mode:'full',...points[i]})))
+ updateExpiry()
+}
+function locateCard(){
+ const card=cards.value[cycle++%cards.value.length]
+ if(card){view.x=width*.65-card.x*scale.value;view.y=height/2-card.y*scale.value;paint()}
+}
 const colors=['#6866e4','#189f91','#e39141','#408ed9','#db7799']
 const symbols:Record<string,string>={text:'T',docx:'W',xlsx:'X',pptx:'P',url:'↗',file:'≡',image:'◩',directory:''}
 const ink:Record<string,string>={docx:'#3f80dd',xlsx:'#209f72',pptx:'#de7649',directory:'#ecad40',image:'#ca6e9b',url:'#278ea9'}
-let frame=0
-const paint=()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(draw)}
+let frame=0,expandedId=''
+const paint=()=>{if(!frame)frame=requestAnimationFrame(render)}
+type Motion={start:number; changes:{from:Box;to:Box;box:Box}[]; dx:number; dy:number; progress:number}
+let motion:Motion|undefined
+function render(now:number){
+ frame=0
+ if(motion){
+   const t=Math.min(1,Math.max(0,(now-motion.start)/240))
+   const progress=1-(1-t)**3
+   for(const {from,to,box} of motion.changes){
+     box.x=from.x+(to.x-from.x)*progress
+     box.y=from.y+(to.y-from.y)*progress
+     box.w=from.w+(to.w-from.w)*progress
+     box.h=from.h+(to.h-from.h)*progress
+   }
+   view.x+=motion.dx*(progress-motion.progress)
+   view.y+=motion.dy*(progress-motion.progress)
+   motion.progress=progress
+   if(expandedId)noteBox.value={...boxById.get(expandedId)!}
+   if(t<1)paint()
+   else motion=undefined
+ }
+ draw()
+}
+function positionTree(next:Box[]){
+ const id=note.value?.node?.nodeId??''
+ const anchor=id||expandedId
+ const from=boxById.get(anchor),to=anchor&&next.find(b=>b.node.nodeId===anchor)
+ const changed=id!==expandedId && from && to
+ // Keep the clicked point in place. Near an edge move the whole map just
+ // enough to reveal the editor, never its DOM independently of the branches.
+ let dx=0,dy=0
+ if(changed){
+   const p=screen(from),dest=screen(to)
+   dx=(id?Math.max(16,Math.min(width-noteWidth()-16,p.x)):p.x)-dest.x
+   dy=(id?Math.max(62+noteHeight/2,Math.min(height-62-noteHeight/2,p.y)):p.y)-dest.y
+ }
+ // A scan can refresh the tree mid-transition. Finish the pending camera
+ // adjustment so the expanded editor stays in the visible area.
+ if(!changed&&motion){
+   dx=motion.dx*(1-motion.progress)
+   dy=motion.dy*(1-motion.progress)
+ }
+ motion=undefined
+ if(changed&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
+   const changes:Motion['changes']=[]
+   for(const box of next){
+     const old=boxById.get(box.node.nodeId)
+     if(!old || old.x===box.x&&old.y===box.y&&old.w===box.w&&old.h===box.h)continue
+     changes.push({from:old,to:{...box},box})
+     Object.assign(box,{x:old.x,y:old.y,w:old.w,h:old.h})
+   }
+   motion={start:performance.now(),changes,dx,dy,progress:0}
+ }else{
+   view.x+=dx;view.y+=dy
+ }
+ expandedId=id
+ boxes=next
+ boxById=new Map(boxes.map(b=>[b.node.nodeId,b]))
+ noteBox.value=boxById.get(id)
+}
 function refresh(){
  const ctx=canvas.value?.getContext('2d')
  if(!store.project||!ctx)return
  ctx.font='600 14px "Microsoft YaHei UI", sans-serif'
- boxes=layout(store.project.root,store.children,s=>ctx.measureText(s).width)
+ const nodeId=note.value?.node?.nodeId
+ positionTree(layout(store.project.root,store.children,s=>ctx.measureText(s).width,
+   editing.value?{parentId:draftParent.value,height:(draftKind.value==='text'?noteHeight:draftKind.value==='url'?100:60)/scale.value}:undefined,
+   nodeId?{nodeId,width:noteWidth()/scale.value,height:noteHeight/scale.value}:undefined))
+ draftBox.value=editing.value?boxes.find(b=>b.node.nodeId===placeholderId):undefined
+ if(editing.value&&!draftBox.value&&!busy.value){
+   discard()
+   store.say('父节点已不可见，请重新选择父节点')
+ }
  paint()
 }
 function draw(){
@@ -25,12 +461,11 @@ function draw(){
  const c=el.getContext('2d')!,css=getComputedStyle(el),v=(x:string)=>css.getPropertyValue('--'+x).trim()
  const ratio=devicePixelRatio
  c.setTransform(ratio,0,0,ratio,0,0);c.clearRect(0,0,width,height)
+ const {x:tx,y:ty}=view
  c.translate(tx,ty);c.scale(scale.value,scale.value)
  const x0=-tx/scale.value,y0=-ty/scale.value,x1=x0+width/scale.value,y1=y0+height/scale.value
- const index=new Map<string,Box>()
  for(const b of boxes){
- index.set(b.node.nodeId,b)
- const a=index.get(b.node.parentId??'')
+ const a=boxById.get(b.node.parentId??'')
  if(!a||a.x+a.w>x1||b.x<x0||Math.min(a.y,b.y)>y1||Math.max(a.y,b.y)<y0)continue
  const x=a.x+a.w
  c.beginPath();c.moveTo(x,a.y);c.bezierCurveTo(x+43,a.y,b.x-45,b.y,b.x,b.y)
@@ -42,9 +477,10 @@ function draw(){
  }
  for(const b of boxes){
  const {x,y,w,h,node:n}=b
- if(x>x1||x+w+35<x0||y+36<y0||y-36>y1)continue
+ if(n.nodeId===placeholderId||n.nodeId===expandedId)continue
+ if(x>x1||x+w+35<x0||y+h/2+10<y0||y-h/2-10>y1)continue
  const root=!n.parentId,selected=n.nodeId===store.selected?.nodeId,hot=hover.value===n.nodeId
- const col=root?v('brand'):colors[b.color],active=selected||hot
+ const col=root?v('brand'):colors[b.color],active=selected||hot||line.value?.target===n.nodeId
  c.lineWidth=active?1.8:1
  if(active)rounded(x-4,y-h/2-4,w+8,h+8,16,col+'20')
  c.shadowColor='#16244710';c.shadowBlur=7;c.shadowOffsetY=3
@@ -62,7 +498,7 @@ function draw(){
  let s=n.title
  if(c.measureText(s).width>w-57){s=s.slice(0,30);while(s.length&&c.measureText(s+'…').width>w-57)s=s.slice(0,-1);s+='…'}
  c.fillText(s,x+46,y+5)
- if(n.childCount!==0||active){
+ if(n.childCount!==0||active||cards.value.length){
  c.lineWidth=1.3;rounded(x+w-10,y-10,20,20,10,v('panel'),col)
  c.fillStyle=col;c.font='bold 13px Arial';c.textAlign='center'
  c.fillText(n.childCount===0?'+':n.collapsed||n.childCount===null?'›':'−',x+w,y+4);c.textAlign='left'
@@ -71,65 +507,271 @@ function draw(){
 }
 function zoom(delta:number,x=width/2,y=height/2){
  const a=scale.value,b=Math.min(2.4,Math.max(.25,a*delta))
- tx=x-(x-tx)*b/a;ty=y-(y-ty)*b/a;scale.value=b;paint()
+ view.x=x-(x-view.x)*b/a;view.y=y-(y-view.y)*b/a;scale.value=b;paint()
 }
 function fit(){
  const right=Math.max(...boxes.map(b=>b.x+b.w+12),1)
  const maxH=boxes.reduce((m,b)=>Math.max(m,Math.abs(b.y)*2+60),1)
  scale.value=Math.min(1,Math.max(.25,Math.min((width-128)/right,(height-150)/maxH)))
- tx=Math.max(56,(width-right*scale.value)/2);ty=height/2;paint()
+ view.x=Math.max(56,(width-right*scale.value)/2);view.y=height/2;paint()
 }
 function focus(id:string){
  const b=boxes.find(v=>v.node.nodeId===id)
- if(b){tx=width/2-(b.x+b.w/2)*scale.value;ty=height/2-b.y*scale.value;paint()}
+ if(b){view.x=width/2-(b.x+b.w/2)*scale.value;view.y=height/2-b.y*scale.value;paint()}
 }
 function hit(x:number,y:number){
- const a=(x-tx)/scale.value,b=(y-ty)/scale.value
- return boxes.find(i=>a>=i.x&&a<=i.x+i.w+12&&Math.abs(i.y-b)<i.h/2)
+ const a=(x-view.x)/scale.value,b=(y-view.y)/scale.value
+ return boxes.find(i=>i.node.nodeId!==placeholderId&&a>=i.x&&a<=i.x+i.w+12&&Math.abs(i.y-b)<i.h/2)
 }
-function down(e:PointerEvent){
- const box=hit(e.offsetX,e.offsetY)
- if(box){
+function openAt(e:MouseEvent){
+ cancelClick()
+ if(blocking.value||busy.value)return
+ if(note.value)closeNote()
+ const p=local(e),box=hit(p.x,p.y)
+ if(!box||Math.hypot(world(p).x-box.x-box.w,world(p).y-box.y)<=13)return
  store.selectedId=box.node.nodeId
- if((e.offsetX-tx)/scale.value>box.x+box.w-12){
- if(box.node.childCount===0)emit('add',box.node);else void store.guard(()=>store.toggle(box.node))
- return
- }}
- start={x:e.offsetX,y:e.offsetY,bx:tx,by:ty,box}
- canvas.value?.setPointerCapture(e.pointerId)
+ emit('open',box.node)
+}
+function local(e:MouseEvent){
+ const rect=canvas.value!.getBoundingClientRect()
+ return {x:e.clientX-rect.left,y:e.clientY-rect.top}
+}
+async function context(e:MouseEvent){
+ cancelClick()
+ cancel()
+ if(editing.value||busy.value)return
+ if(note.value&&!(await textCard.value?.save(true)))return
+ const {x,y}=local(e),box=hit(x,y)
+ emit('menu',box?.node,e.clientX,e.clientY)
+}
+function down(e:PointerEvent,card?:Card){
+ if(e.button!==0||start||busy.value)return
+ cancelClick()
+ const p=local(e),box=card?undefined:hit(p.x,p.y)
+ if(editing.value&&(card||box||saving.value)){
+   nameInput.value?.focus()
+   return
+ }
+ const handle=box&&Math.hypot(world(p).x-box.x-box.w,world(p).y-box.y)<=13
+ if(box&&!note.value?.node)store.selectedId=box.node.nodeId
+ start={...p,pointer:e.pointerId,origin:{x:card?.x??view.x,y:card?.y??view.y},box,handle,card}
+ if(canvas.value?.hasPointerCapture(e.pointerId)===false && e.isTrusted)canvas.value.setPointerCapture(e.pointerId)
+}
+function cardAt({x,y}:Point){
+ if(x<0||y<0||x>width||y>height)return
+ const active=note.value?.draft,rect=textCard.value?.$el.getBoundingClientRect()
+ if(active&&rect&&!note.value?.parent&&canvas.value){
+   const bounds=canvas.value.getBoundingClientRect()
+   const left=rect.left-bounds.left,top=rect.top-bounds.top
+   if(x>=left-8&&x<=left+rect.width&&y>=top&&y<=top+rect.height)
+     return {card:active,x:left+cardWidth/2,y:top+rect.height/2}
+ }
+ const list=positioned.value
+ for(let i=list.length-1;i>=0;i--){
+   const c=list[i]
+   if(c.card.id===active?.id)continue
+   if(Math.abs(c.x-x)<=cardWidth/2+9&&Math.abs(c.y-y)<=cardHeight/2+4)return c
+ }
+}
+function moveProblem(child:NodeView,parent:NodeView){
+ if(!child.parentId)return '根节点不能移动'
+ if(child.nodeId===parent.nodeId)return '不能把节点连接到自身'
+ if(child.parentId===parent.nodeId)return '该节点已经位于此父节点下'
+ if(child.state!=='ok'||parent.state!=='ok'||parent.indexMode==='entryOnly')return '请先核对节点状态及父节点的索引方式'
+ const visited=new Set<string>()
+ for(let id=parent.parentId;id;id=boxById.get(id)?.node.parentId??null){
+   if(id===child.nodeId||visited.has(id))return '不能把节点移到自己的后代下'
+   visited.add(id)
+ }
+}
+function connection(box:Box,handle:boolean|undefined,p:Point){
+ const staged=cardAt(p)
+ if(staged){
+   if(!handle)return {end:p}
+    const problem=parentProblem(box.node)
+    return {card:staged.card,end:problem?p:{x:staged.x-cardWidth/2,y:staged.y},target:problem?undefined:staged.card.id,problem}
+ }
+ const other=hit(p.x,p.y)
+ if(!other)return {end:p}
+ // The right port assigns children. Dragging a node body moves that node.
+ const child=handle?other.node:box.node,parent=handle?box.node:other.node
+ const problem=moveProblem(child,parent)
+ return {child,parent,problem,target:problem?undefined:other.node.nodeId,
+   end:problem?p:screen({x:other.x+(handle?0:other.w),y:other.y})}
 }
 function move(e:PointerEvent){
- const b=hit(e.offsetX,e.offsetY)
- hover.value=b?.node.nodeId??''
- if(!start)return
- const dx=e.offsetX-start.x,dy=e.offsetY-start.y
- if(Math.hypot(dx,dy)<6)return
+ const p=local(e)
+ if(!start){hover.value=hit(p.x,p.y)?.node.nodeId??'';return}
+ if(start.pointer!==e.pointerId)return
+ const dx=p.x-start.x,dy=p.y-start.y
+ if(!dragging.value&&Math.hypot(dx,dy)<5)return
  dragging.value=true
- if(!start.box){tx=start.bx+dx;ty=start.by+dy;paint()}
+ const {box,card,origin}=start
+ if(card){
+   card.x=origin.x+dx/scale.value;card.y=origin.y+dy/scale.value
+ }else if(!box){
+   view.x=origin.x+dx;view.y=origin.y+dy;paint()
+ }else{
+   const link=connection(box,start.handle,p),b=link.end
+   const outgoing=start.handle||link.card
+   const a=screen({x:box.x+(outgoing?box.w:0),y:box.y})
+   const bend=Math.max(42,Math.abs(b.x-a.x)*.45)*(outgoing?1:-1)
+   line.value={path:`M${a.x},${a.y} C${a.x+bend},${a.y} ${b.x-bend},${b.y} ${b.x},${b.y}`,target:link.target}
+ }
 }
-function up(e:PointerEvent){
- const b=hit(e.offsetX,e.offsetY)
- if(dragging.value&&start?.box?.node.parentId&&b&&b!==start.box)emit('move',start.box.node,b.node)
- dragging.value=false;start=null
+function cancel(){
+ const pointer=start?.pointer
+ if(start?.card&&isTextDraft(start.card)&&dragging.value)flushDrafts()
+ start=undefined;dragging.value=false;line.value=undefined
+ if(pointer!==undefined&&canvas.value?.hasPointerCapture(pointer))canvas.value.releasePointerCapture(pointer)
 }
-function dropAt(x:number,y:number){
- const rect=canvas.value?.getBoundingClientRect()
- return rect?hit(x/devicePixelRatio-rect.left,y/devicePixelRatio-rect.top)?.node:undefined
+async function up(e:PointerEvent){
+ if(!start||start.pointer!==e.pointerId)return
+ move(e)
+ const {box,handle,card}=start,drag=dragging.value,p=local(e)
+ cancel()
+ if(note.value?.parent){
+   if(!drag&&!box)closeNote()
+   return
+ }
+ if(editing.value){
+   if(!drag&&!box&&!linkedDraft.value)void finish()
+   return
+ }
+ if(note.value?.node){
+   if(drag&&!box)return
+   if(!await textCard.value?.save(true))return
+   if(box)store.selectedId=box.node.nodeId
+ }
+ if(card){
+   if(!drag&&isTextDraft(card))showDraft(card)
+   return
+ }
+ if(!box){
+   if(!drag&&note.value)closeNote()
+   return
+ }
+ const node=box.node
+ if(!drag){
+   if(note.value)closeNote()
+   if(handle){
+     if(node.childCount===0)void beginCreate(node)
+     else void store.guard(()=>store.toggle(node))
+   }else if(node.kind==='text'&&/\.txt$/i.test(node.name)){
+     // Allow a double click to reach the canvas before mounting the editor.
+     clickTimer=window.setTimeout(()=>{
+       const current=boxById.get(node.nodeId)
+       if(current&&!note.value&&!editing.value&&store.selectedId===node.nodeId)openNote(current)
+     },280)
+   }
+   return
+ }
+ const link=connection(box,handle,p)
+ if(note.value&&note.value.draft?.id!==link.card?.id)closeNote()
+ if(link.card?.type==='draft'){
+   void beginCreate(node,link.card.kind,link.card)
+ }else if(link.card?.type==='source'){
+    const issue=parentProblem(node)
+    if(issue)return store.say(issue)
+   const source=link.card.source
+   if(Date.parse(source.expiresAt)<=Date.now())return store.say('暂存已过期，请重新拖入该文件或目录')
+   emit('connect',node,source,link.card.mode)
+ }else if(link.problem){
+   store.say(link.problem)
+ }else if(link.child&&link.parent){
+   emit('move',link.child,link.parent)
+ }
+}
+function escape(e:KeyboardEvent){
+ if(note.value&&!e.defaultPrevented){textCard.value?.hotkey(e);return}
+ if(e.key==='Escape'&&!e.isComposing&&e.keyCode!==229){cancel();discard()}
+}
+function wheel(e:WheelEvent){
+ if(start)return
+ const p=local(e)
+ zoom(Math.exp(-e.deltaY*.0014),p.x,p.y)
 }
 function resize(){
  if(!canvas.value)return
  width=canvas.value.clientWidth;height=canvas.value.clientHeight
+ viewport.width=width;viewport.height=height
  canvas.value.width=width*devicePixelRatio;canvas.value.height=height*devicePixelRatio;paint()
 }
 const observer=new ResizeObserver(resize)
-watch(()=>[store.children,store.project?.root],refresh,{deep:true})
-watch(()=>[hover.value,store.selectedId,store.appearance],()=>nextTick(paint),{deep:true})
-onMounted(()=>{observer.observe(canvas.value!);resize();refresh();fit()})
-onUnmounted(()=>{observer.disconnect();cancelAnimationFrame(frame)})
-defineExpose({fit,focus,dropAt})
+watch(()=>[store.children,store.project?.root,draftParent.value,draftKind.value,note.value?.node?.nodeId,
+  editing.value||note.value?.node?scale.value:null,note.value?.node?viewport.width:null],refresh,{deep:true})
+watch(()=>[hover.value,store.selectedId,store.appearance,cards.value.length,line.value?.target],()=>nextTick(paint),{deep:true})
+onMounted(()=>{
+ observer.observe(canvas.value!);resize();refresh();fit()
+ window.addEventListener('pagehide',flushDrafts)
+ window.addEventListener('keydown',escape);window.addEventListener('blur',cancel)
+})
+onUnmounted(()=>{
+ cancelClick();flushDrafts()
+ window.removeEventListener('pagehide',flushDrafts)
+ observer.disconnect();cancelAnimationFrame(frame);clearTimeout(expiryTimer)
+ window.removeEventListener('keydown',escape);window.removeEventListener('blur',cancel)
+})
+defineExpose({fit,focus,stage,stageDraft,removeSource:removeCard,beginCreate,editing:blocking,saving:busy,prepareClose})
 </script>
 <template>
-<canvas ref="canvas" :style="{cursor:dragging?'grabbing':hover?'pointer':'grab'}" @wheel.prevent="zoom(Math.exp(-$event.deltaY*.0014),$event.offsetX,$event.offsetY)" @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="start=null;dragging=false" @dblclick="store.selected && hit($event.offsetX,$event.offsetY) && emit('open',store.selected)"/>
+<canvas ref="canvas" :style="{cursor:line?'crosshair':dragging?'grabbing':hover?'pointer':'grab'}"
+ @wheel.prevent="wheel" @contextmenu.prevent="context" @pointerdown="down($event)" @pointermove="move"
+ @pointerup="up" @pointercancel="cancel" @lostpointercapture="cancel" @pointerleave="hover=''"
+ @dblclick="openAt"/>
+<TextCard v-if="note" ref="textCard" :key="note.draft?.id??note.node?.nodeId" :style="notePosition"
+ :node="note.node" :draft="note.draft" :parent="note.parent" :local-status="localStatus"
+ :snap="!!line&&!!note.draft&&line.target===note.draft.id"
+ @edit="editDraft" @close="closeNote" @created="noteCreated" @recover="recoverNote" @flush="flushDrafts"
+ @drag="down($event,note.draft)"/>
+<div v-else-if="draftPoint" class="draft-node" :data-kind="draftKind"
+ :style="{left:draftPoint.x+'px',top:draftPoint.y+'px',width:editorWidth+'px'}"
+ @input="problem=''" @contextmenu.stop>
+ <div class="draft-row">
+  <label class="draft-type" :title="linkedDraft?draftType.name:'更改类型'">
+   <component :is="draftType.icon"/>{{draftType.name}}<ChevronDown v-if="!linkedDraft"/>
+   <select v-if="!linkedDraft" v-model="draftKind" aria-label="子节点类型" :disabled="saving" @change="switchKind">
+    <option v-for="k in kinds" :key="k.id" :value="k.id">{{k.name}}</option>
+   </select>
+  </label>
+   <input v-if="!urlOnly" ref="nameInput" v-model="title" class="draft-name" aria-label="子节点名称"
+   :placeholder="draftKind==='directory'?'输入文件夹名称':'输入名称'" :disabled="saving" @keydown.enter="enter">
+   <small v-if="!urlOnly&&draftType.ext&&!title.toLowerCase().endsWith(draftType.ext)">{{draftType.ext}}</small>
+  <LoaderCircle v-if="saving" class="spin"/>
+  <template v-else>
+    <button v-if="linkedDraft" class="confirm-create" @click="finish">{{urlOnly?'创建':'重试创建'}}</button>
+    <button :title="linkedDraft?'返回暂存 (Esc)':'取消新建 (Esc)'" :aria-label="linkedDraft?'返回暂存':'取消新建'" @click="discard"><X/></button>
+  </template>
+ </div>
+ <input v-if="draftKind==='url'" ref="urlInput" v-model="address" type="url" aria-label="网址"
+   placeholder="https://example.com" :disabled="saving" @keydown.enter="enter">
+ <div v-if="problem" class="draft-error" role="alert">{{problem}}</div>
+</div>
+<svg v-if="line" class="pending-line" aria-hidden="true"><path :d="line.path" :class="{snap:line.target}"/></svg>
+<div v-for="{card,x,y} in positioned" v-show="card.id!==linkedDraft?.id&&card.id!==note?.draft?.id" :key="card.id" class="pending-card"
+ :data-kind="card.type==='draft'?card.kind:undefined"
+ :class="{snap:line?.target===card.id, expired:card.type==='source' && expired(card.source)}"
+ :style="{left:x+'px',top:y+'px',width:cardWidth+'px',height:cardHeight+'px'}"
+ :title="card.type==='source'?card.source.displayPath:'从父节点拉线到此处新建'" @pointerdown="down($event,card)" @wheel.prevent="wheel" @contextmenu.prevent>
+ <span class="pending-icon"><component v-if="card.type==='draft'" :is="kindFor(card.kind).icon"/><Folder v-else-if="card.source.kind==='directory'"/><File v-else/></span>
+  <div v-if="isTextDraft(card)"><b>{{card.title||'未命名文本'}}</b><small>{{creatingCards.has(card.id)?'正在创建…':card.text || '单击编辑 · 连线即创建'}}</small></div>
+  <div v-else-if="card.type==='draft'"><b>{{defaultDraftTitle(card.kind)}}</b><small v-if="creatingCards.has(card.id)">正在创建…</small><small v-else>{{card.kind==='url'?'连线后输入网址 · Enter 创建':'连线即创建 · 冲突时再修改'}}</small></div>
+ <div v-else><b>{{ card.source.name }}</b>
+  <small v-if="card.id===connecting">正在复制…</small>
+  <small v-else-if="expired(card.source)">已过期 · 请重新拖入</small>
+  <select v-else-if="card.source.kind==='directory'" v-model="card.mode" aria-label="导入索引方式" @pointerdown.stop>
+   <option value="full">完整索引</option><option value="lazy">按需索引</option><option value="entryOnly">仅登记目录</option>
+  </select>
+  <small v-else>暂存 · 连线即复制</small>
+ </div>
+  <button :disabled="card.id===connecting||creatingCards.has(card.id)" title="移出暂存" aria-label="移出暂存" @pointerdown.stop @click="dismissCard(card)"><X/></button>
+</div>
+<button v-if="cards.length" class="pending-count float" title="依次定位暂存项，文本草稿保存在本机" @click="locateCard"><LocateFixed/>暂存 {{ cards.length }}</button>
+ <div class="canvas-hint">{{note?.node?'Ctrl + S 保存 · 点击空白处保存并收起 · Esc 暂存修改':note?.parent?(busy?'正在创建到「'+note.parent.title+'」…':'修改后按 Ctrl + Enter 重试 · Esc 收起草稿'):note?'编辑标题和正文 · 从父节点右侧圆点连到此卡即创建':linkedDraft?(urlOnly?'输入网址后按 Enter 创建 · Esc 返回暂存':'修改后按 Enter 创建 · Esc 返回暂存'):editing?'点击空白处或按 Enter 创建 · Esc 取消':cards.length?'从父节点右侧圆点连到暂存卡即创建或复制':'从新父节点右侧圆点连到要移动的节点 · 空白处右键暂存新建项' }}</div>
 <div class="zoom float"><button title="缩小" @click="zoom(1/1.2)"><Minus/></button><span>{{Math.round(scale*100)}}%</span><button title="放大" @click="zoom(1.2)"><Plus/></button><i/><button title="适合画布" @click="fit"><Scan/></button></div>
 <button v-if="store.selected && store.more[store.selected.nodeId]" class="next float" @click="store.guard(()=>store.page(store.selectedId,true))">加载更多子节点 <ChevronRight/></button>
 </template>
+<style scoped>
+.draft-node .confirm-create { width: auto; padding: 0 7px; white-space: nowrap; color: var(--brand); background: var(--soft); }
+.pending-card[data-kind=text] small {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+</style>

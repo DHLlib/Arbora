@@ -1,0 +1,103 @@
+use crate::disk::{err, id, invalid, normal, Fault, R};
+use crate::project::validate;
+use chrono::Utc;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File},
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+fn display_root(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
+}
+
+pub fn remember(file: &Path, root: &Path, project_id: &str) -> R<()> {
+    fs::create_dir_all(file.parent().ok_or_else(invalid)?)?;
+    let mut db = Connection::open(file)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS recent (
+            seq INTEGER PRIMARY KEY, recent_id TEXT UNIQUE NOT NULL, path TEXT UNIQUE NOT NULL,
+            project_id TEXT NOT NULL, opened TEXT NOT NULL
+        )",
+    )?;
+    let path = root.to_str().ok_or_else(invalid)?;
+    let recent_id = tx
+        .query_row(
+            "SELECT recent_id FROM recent WHERE path=?1 AND project_id=?2",
+            params![path, project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_else(id);
+    tx.execute("DELETE FROM recent WHERE path=?", [path])?;
+    tx.execute(
+        "INSERT INTO recent(recent_id,path,project_id,opened) VALUES(?,?,?,?)",
+        params![recent_id, path, project_id, Utc::now().to_rfc3339()],
+    )?;
+    tx.execute(
+        "DELETE FROM recent WHERE seq IN (SELECT seq FROM recent ORDER BY seq DESC LIMIT -1 OFFSET 12)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn list(file: &Path) -> R<Value> {
+    if !file.try_exists()? {
+        return Ok(json!({"projects":[]}));
+    }
+    let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut statement = db.prepare("SELECT recent_id,path,opened FROM recent ORDER BY seq DESC")?;
+    let rows = statement.query_map([], |row| {
+        let display = display_root(&row.get::<_, String>(1)?);
+        let name = Path::new(&display)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&display);
+        Ok(
+            json!({"recentId":row.get::<_,String>(0)?, "name":name, "displayRoot":display,
+                  "lastOpenedAt":row.get::<_,String>(2)?}),
+        )
+    })?;
+    Ok(json!({"projects":rows.collect::<rusqlite::Result<Vec<_>>>()?}))
+}
+
+// Keep the validated index in place until the project session has opened it.
+pub fn resolve(file: &Path, recent_id: &str) -> R<(PathBuf, File)> {
+    let missing = || Fault("NOT_FOUND", "找不到该最近项目，请重新选择根目录".into());
+    if !file.try_exists()? {
+        return Err(missing());
+    }
+    let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (path, expected): (String, String) = db
+        .query_row(
+            "SELECT path,project_id FROM recent WHERE recent_id=?",
+            [recent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(missing)?;
+    let root = PathBuf::from(path);
+    normal(&root)?;
+    let index = root.join(".filemind");
+    normal(&index)?;
+    let pin = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&index)?;
+    let db = Connection::open_with_flags(&index, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    validate(&db)?;
+    let actual: String = db.query_row("SELECT project_id FROM project", [], |row| row.get(0))?;
+    if actual != expected {
+        return err("SOURCE_CHANGED", "目录中的索引已更换，请重新选择根目录");
+    }
+    Ok((root, pin))
+}

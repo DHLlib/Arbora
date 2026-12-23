@@ -1,9 +1,10 @@
-use crate::disk::*;
+use crate::{disk::*, scan::Scan};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value as V};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    os::windows::io::{FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
 };
 pub struct Project {
@@ -12,9 +13,44 @@ pub struct Project {
     pub session: String,
     pub rid: String,
     pub project_id: String,
-    _lock: fs::File,
+    _lock: OwnedHandle,
 }
-const COLUMNS:&str="SELECT id,parent_id,name,kind,custom_title,container,version,state,collapsed,index_mode,scan,(SELECT count(*) FROM nodes c WHERE c.parent_id=n.id) FROM nodes n";
+// A project can be opened from different portable copies, with different
+// profile and temporary directories. Keep the reservation in Windows instead.
+fn reserve_project(root: &Path) -> R<OwnedHandle> {
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
+        System::Threading::CreateMutexW,
+    };
+    let name: Vec<u16> = format!(r"Global\FileMind.Project.{}", key(root)?)
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // We only need object existence, never thread-affine mutex ownership.
+    let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if existing {
+        return err("INDEX_BUSY", "该项目已由另一窗口打开");
+    }
+    Ok(handle)
+}
+// Keep the original IDs, titles and file keys for recovery. An ignored warning
+// still describes a missing path. Losing a companion hides its children only.
+const COLUMNS: &str = "SELECT id,parent_id,name,kind,custom_title,container,version,state,collapsed,index_mode,scan,
+    CASE WHEN EXISTS (SELECT 1 FROM issues WHERE node_id=n.id AND reason='missing')
+         THEN 0 ELSE (SELECT count(*) FROM nodes c WHERE c.parent_id=n.id
+              AND NOT EXISTS (SELECT 1 FROM issues WHERE node_id=c.id AND part='self' AND reason='missing'))
+    END FROM nodes n";
+const HIDDEN: &str = "WITH RECURSIVE hidden(id) AS (
+    SELECT node_id FROM issues WHERE node_id IS NOT NULL AND part='self' AND reason='missing'
+    UNION SELECT n.id FROM nodes n JOIN issues i ON i.node_id=n.parent_id
+          WHERE i.part='container' AND i.reason='missing'
+    UNION SELECT n.id FROM nodes n JOIN hidden h ON h.id=n.parent_id
+)";
 fn view(r: &rusqlite::Row, root: &Path) -> rusqlite::Result<V> {
     let n: String = r.get(2)?;
     let k: String = r.get(3)?;
@@ -55,33 +91,97 @@ pub fn validate(db: &Connection) -> R<()> {
     }
     Ok(())
 }
+
+fn migrate_issues(db: &Connection) -> R<()> {
+    let has_ignored: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('issues') WHERE name='ignored')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_ignored {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE issues ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0 CHECK (ignored IN (0,1));",
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+// Run before exposing the first page, including for unopened lazy branches.
+// Only remove leaf records. A user may have attached a real companion folder
+// to an old node, in which case its subtree must remain recoverable.
+fn remove_legacy_owner_files(db: &Connection) -> R<()> {
+    let tx = db.unchecked_transaction()?;
+    // Existing v1 databases build this tiny partial index only once.
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS owner_file_candidates ON nodes(name_key) WHERE name_key GLOB '~$*';")?;
+    // Older deletion paths could leave entry warnings after their node was
+    // removed. Project warnings are independent records and must survive.
+    let orphaned = tx.execute(
+        "DELETE FROM issues WHERE node_id IS NULL AND part IN ('self','container')",
+        [],
+    )?;
+    let mut parents = HashSet::new();
+    {
+        let mut candidates = tx.prepare(
+            "SELECT id,parent_id,name FROM nodes n
+             WHERE name_key GLOB '~$*' AND kind!='directory' AND container IS NULL
+             AND NOT EXISTS (SELECT 1 FROM nodes c WHERE c.parent_id=n.id)",
+        )?;
+        let mut rows = candidates.query([])?;
+        let mut obsolete = Vec::new();
+        while let Some(row) = rows.next()? {
+            if office_owner_name(&row.get::<_, String>(2)?) {
+                obsolete.push(row.get::<_, String>(0)?);
+                parents.insert(row.get::<_, String>(1)?);
+            }
+        }
+        for uid in obsolete {
+            // The FK otherwise leaves an orphaned warning with NULL node_id.
+            tx.prepare_cached("DELETE FROM issues WHERE node_id=?")?
+                .execute([&uid])?;
+            tx.prepare_cached("DELETE FROM nodes WHERE id=?")?
+                .execute([uid])?;
+        }
+    }
+    if !parents.is_empty() || orphaned > 0 {
+        for parent in parents {
+            tx.prepare_cached("UPDATE nodes SET version=version+1 WHERE id=?")?
+                .execute([parent])?;
+        }
+        tx.execute("UPDATE project SET revision=revision+1", [])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 impl Project {
+    #[cfg(test)]
     pub fn open(dir: &Path, bind: bool) -> R<Self> {
+        Ok(Self::open_with_scan(dir, bind)?.0)
+    }
+    pub fn open_with_scan(dir: &Path, bind: bool) -> R<(Self, Scan)> {
+        Self::open_index(dir, bind, &dir.join(".filemind"))
+    }
+    pub(crate) fn open_index(dir: &Path, bind: bool, index: &Path) -> R<(Self, Scan)> {
         normal(dir)?;
         let root = fs::canonicalize(dir)?;
-        let index = root.join(".filemind");
+        // Production stores .filemind in the root. A benchmark operating on a
+        // private database copy must never reserve the user's live session.
+        let lock = reserve_project(index.parent().ok_or_else(invalid)?)?;
         if bind {
             if root.join(".filemind.json").try_exists()? {
                 return err("INDEX_INVALID", "检测到旧索引，未修改文件");
             }
-            fs::File::create_new(&index)?;
+            fs::File::create_new(index)?;
         }
-        normal(&index)?;
-        let lock_dir = std::env::temp_dir().join("filemind-session-locks");
-        fs::create_dir_all(&lock_dir)?;
-        let lock = fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_dir.join(key(&root)?))?;
-        lock.try_lock()
-            .map_err(|_| Fault("INDEX_BUSY", "该项目已由另一窗口打开".into()))?;
+        normal(index)?;
         let db = Connection::open_with_flags(index, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.execute_batch(
             "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
         )?;
         if bind {
+            // Larger pages reduce small random writes during bulk initialization.
+            db.execute_batch("PRAGMA page_size=16384;")?;
             db.execute_batch(include_str!("../../contracts/v1/index.sql"))?;
             let t = db.unchecked_transaction()?;
             let rid = id();
@@ -90,6 +190,7 @@ impl Project {
             t.commit()?;
         }
         validate(&db)?;
+        migrate_issues(&db)?;
         let (project_id, rid): (String, String) =
             db.query_row("SELECT project_id,root_id FROM project", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -117,8 +218,26 @@ impl Project {
             )?;
             t.commit()?;
         }
-        this.scan_one(&this.rid)?;
-        Ok(this)
+        if !bind {
+            remove_legacy_owner_files(&this.db)?;
+            // Open every map at its root and first row of children. Old indexes
+            // can retain expanded descendants from an earlier session.
+            let tx = this.db.unchecked_transaction()?;
+            let changed = tx.execute(
+                "UPDATE nodes SET collapsed=(id != ?1),version=version+1
+                 WHERE collapsed != (id != ?1)",
+                [&this.rid],
+            )?;
+            if changed > 0 {
+                tx.execute("UPDATE project SET revision=revision+1", [])?;
+            }
+            tx.commit()?;
+        }
+        let mut scan = Scan::start(&this, &this.rid)?;
+        // Never publish a stale root listing after offline changes. Descendants
+        // remain queued for the background worker.
+        scan.batch(&this, true, |_| Ok(()))?;
+        Ok((this, scan))
     }
     pub fn rev(&self) -> R<i64> {
         Ok(self
@@ -188,6 +307,35 @@ impl Project {
         }
         Ok(p)
     }
+    pub fn open_path(&self, uid: &str) -> R<PathBuf> {
+        match self.path(uid) {
+            Err(Fault("NOT_FOUND", _)) => {
+                // A click can beat the OS event. Reconcile the nearest surviving
+                // parent, even if a whole directory was moved out of the project.
+                for parent in self.chain(uid)?.into_iter().rev().skip(1) {
+                    match Scan::start(self, &parent) {
+                        Ok(mut scan) => {
+                            scan.batch(self, true, |_| Ok(()))?;
+                            break;
+                        }
+                        Err(Fault("NOT_FOUND", _)) => continue,
+                        Err(other) => return Err(other),
+                    }
+                }
+                match self.path(uid) {
+                    Err(Fault("NOT_FOUND", _)) => err("NOT_FOUND", "文件或目录已移走或删除，已重新核对所在目录"),
+                    result => result,
+                }
+            }
+            Err(Fault("SOURCE_CHANGED", _)) if self.get(uid)?["kind"] != "directory" => {
+                // A double click can beat the watcher. Let the same reconciliation
+                // rules decide whether this is a safe same-name file replacement.
+                Scan::refresh(self, uid)?.batch(self, true, |_| Ok(()))?;
+                self.path(uid)
+            }
+            result => result,
+        }
+    }
     pub fn write_content(&self, uid: &str, d: &V) -> R<V> {
         let node = self.get(uid)?;
         if d["expectedVersion"] != node["version"] {
@@ -228,6 +376,95 @@ impl Project {
         }
         Ok(None)
     }
+    pub fn issues_page(&self, d: &V) -> R<V> {
+        let limit = d["limit"].as_i64().filter(|n| (1..=500).contains(n)).ok_or_else(invalid)?;
+        let rev = self.rev()?;
+        let prefix = format!("{rev}-{limit}-issues:");
+        let after = if d["cursor"].is_null() {
+            ""
+        } else {
+            field(d, "cursor")?.strip_prefix(&prefix)
+                .ok_or_else(|| Fault("CURSOR_STALE", "问题清单已更新，请重新加载".into()))?
+        };
+        let mut q = self.db.prepare_cached("SELECT i.id,i.node_id,i.part,i.reason,i.message,i.paths_json,
+            CASE WHEN i.part='container' THEN n.container ELSE n.name END
+            FROM issues i LEFT JOIN nodes n ON n.id=i.node_id
+            WHERE i.id>?1 AND i.ignored=0 ORDER BY i.id LIMIT ?2")?;
+        let mut rows = q.query(params![after, limit + 1])?;
+        let mut items = Vec::new();
+        while let Some(r) = rows.next()? {
+            let mut paths = serde_json::from_str::<Vec<String>>(&r.get::<_,String>(5)?)
+                .map_err(|_| Fault("INDEX_INVALID", "问题记录路径无效".into()))?;
+            if paths.is_empty() {
+                if let Some(name) = r.get::<_, Option<String>>(6)? {
+                    paths.push(name);
+                }
+            }
+            items.push(json!({"issueId":r.get::<_,String>(0)?,"nodeId":r.get::<_,Option<String>>(1)?,"part":r.get::<_,String>(2)?,"reason":r.get::<_,String>(3)?,"message":r.get::<_,String>(4)?,"paths":paths}));
+        }
+        let next = if items.len() > limit as usize {
+            items.pop();
+            Some(format!("{prefix}{}", field(items.last().unwrap(),"issueId")?))
+        } else {
+            None
+        };
+        Ok(json!({"revision":rev,"items":items,"nextCursor":next}))
+    }
+    pub fn ignore_issue(&self, issue_id: &str) -> R<V> {
+        if issue_id.trim().is_empty() {
+            return Err(invalid());
+        }
+        let t = self.db.unchecked_transaction()?;
+        if t.execute("UPDATE issues SET ignored=1 WHERE id=?1", [issue_id])? == 0 {
+            return err("NOT_FOUND", "问题记录不存在，请刷新");
+        }
+        t.execute("UPDATE project SET revision=revision+1", [])?;
+        let revision: i64 =
+            t.query_row("SELECT revision FROM project", [], |r| r.get(0))?;
+        t.commit()?;
+        Ok(json!({"revision":revision}))
+    }
+    // Resolve just this page's distinct ancestors from the index, including
+    // collapsed branches. A file parent's children live in its companion folder.
+    fn search_paths(&self, items: &mut [V]) -> R<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let parents: Vec<_> = items.iter().map(|item| &item["parentId"]).collect();
+        let mut stmt = self.db.prepare_cached(
+            "WITH RECURSIVE ancestors(id) AS (
+                SELECT value FROM json_each(?1)
+                UNION SELECT n.parent_id FROM ancestors a JOIN nodes n ON n.id=a.id
+                      WHERE n.parent_id IS NOT NULL
+             )
+             SELECT n.id, n.parent_id, CASE WHEN n.kind='directory' THEN n.name ELSE n.container END
+             FROM ancestors a JOIN nodes n ON n.id=a.id WHERE n.parent_id IS NOT NULL",
+        )?;
+        let folders = stmt
+            .query_map([json!(parents).to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, (row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        for item in items {
+            let mut parts = vec![field(item, "name")?];
+            let mut current = field(item, "parentId")?;
+            while current != self.rid {
+                if parts.len() > folders.len() {
+                    return err("INDEX_INVALID", "搜索结果的上级目录缺失或存在循环");
+                }
+                let (parent, folder) = folders.get(current)
+                    .ok_or_else(|| Fault("INDEX_INVALID", "搜索结果的上级目录缺失".into()))?;
+                parts.push(folder);
+                current = parent;
+            }
+            if parts.len() == 1 {
+                parts.push(".");
+            }
+            parts.reverse();
+            item["relativePath"] = V::String(parts.join("\\"));
+        }
+        Ok(())
+    }
     pub fn page(&self, d: &V, search: bool) -> R<V> {
         let limit = d["limit"]
             .as_i64()
@@ -244,14 +481,22 @@ impl Project {
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| Fault("CURSOR_STALE", "数据已更新，请重新加载".into()))?
         };
-        let clause = if search {
-            "WHERE parent_id IS NOT NULL AND (instr(lower(name),lower(?1)) OR instr(lower(custom_title),lower(?1))) ORDER BY lower(coalesce(custom_title,name)),id"
+        let (prefix_sql, clause) = if search {
+            (HIDDEN, "WHERE parent_id IS NOT NULL AND (instr(lower(name),lower(?1)) OR instr(lower(custom_title),lower(?1)))
+                AND id NOT IN hidden ORDER BY lower(coalesce(custom_title,name)),id")
         } else {
-            "WHERE parent_id=?1 ORDER BY sort_key,id"
+            // A page needs just its ancestor chain, not a traversal of every
+            // missing subtree. Filter before applying LIMIT and OFFSET.
+            ("WITH RECURSIVE lineage(id) AS (SELECT ?1 UNION SELECT n.parent_id FROM nodes n
+                JOIN lineage l ON l.id=n.id WHERE n.parent_id IS NOT NULL)",
+             "WHERE parent_id=?1 AND NOT EXISTS (SELECT 1 FROM lineage l JOIN issues i ON i.node_id=l.id
+                  WHERE i.reason='missing' AND i.part IN ('self','container'))
+                AND NOT EXISTS (SELECT 1 FROM issues WHERE node_id=n.id AND part='self' AND reason='missing')
+                ORDER BY sort_key,id")
         };
         let mut stmt = self
             .db
-            .prepare(&format!("{COLUMNS} {clause} LIMIT ?2 OFFSET ?3"))?;
+            .prepare(&format!("{prefix_sql} {COLUMNS} {clause} LIMIT ?2 OFFSET ?3"))?;
         let mut items = stmt
             .query_map(params![target, limit + 1, offset], |r| view(r, &self.root))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -261,146 +506,17 @@ impl Project {
         } else {
             None
         };
+        if search {
+            self.search_paths(&mut items)?;
+        }
         let mut page = json!({"items":items,"revision":rev,"nextCursor":cursor});
         if search {
             page["partial"] = json!(self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM nodes WHERE scan!='complete')",
+                &format!("{HIDDEN} SELECT EXISTS(SELECT 1 FROM nodes WHERE scan!='complete' AND id NOT IN hidden)"),
                 [],
                 |r| r.get::<_, bool>(0)
             )?)
         }
         Ok(page)
-    }
-    // Match only unique same-directory identities. Ambiguous entries stay visible for review.
-    pub fn scan_one(&self, uid: &str) -> R<Vec<String>> {
-        let Some(path) = self.container(uid)? else {
-            return Ok(vec![]);
-        };
-        let parent = self.get(uid)?;
-        if parent["indexMode"] == "entryOnly" {
-            return Ok(vec![]);
-        }
-        let mut entries = HashMap::new();
-        let mut identities: HashMap<String, Vec<String>> = HashMap::new();
-        let mut incomplete = false;
-        for item in fs::read_dir(&path)? {
-            let p = item?.path();
-            let Ok(n) = name(&p) else {
-                incomplete = true;
-                continue;
-            };
-            if safe(&n).is_err() {
-                continue;
-            }
-            let Ok(k) = key(&p) else {
-                incomplete = true;
-                continue;
-            };
-            let nk = n.to_uppercase();
-            identities.entry(k.clone()).or_default().push(nk.clone());
-            entries.insert(nk, (p, k));
-        }
-        let t = self.db.unchecked_transaction()?;
-        let rows=t.prepare("SELECT id,name,file_key,container,container_file_key,state,index_mode FROM nodes WHERE parent_id=?")?.query_map([uid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut dirty = false;
-        let mut children = vec![];
-        for (nid, n, f, c, cf, state, mode) in rows {
-            let mut st = "ok";
-            let mut descend = false;
-            for (is_container, old, previous) in [(false, Some(n), f), (true, c, cf)] {
-                let Some(old) = old else { continue };
-                let nk = old.to_uppercase();
-                let candidate = entries.remove(&nk).or_else(|| {
-                    let keys = identities.get(previous.as_ref()?)?;
-                    if keys.len() == 1 {
-                        entries.remove(&keys[0])
-                    } else {
-                        None
-                    }
-                });
-                let Some((p, k)) = candidate else {
-                    st = if incomplete {
-                        "inaccessible"
-                    } else {
-                        "missing"
-                    };
-                    continue;
-                };
-                if previous.as_ref().is_some_and(|v| v != &k) {
-                    st = "conflict";
-                    continue;
-                }
-                let new_name = name(&p)?;
-                if old != new_name || previous.is_none() {
-                    let sql = if is_container {
-                        "UPDATE nodes SET container=?1,container_key=?2,container_file_key=?3,version=version+1 WHERE id=?4"
-                    } else {
-                        "UPDATE nodes SET name=?1,name_key=?2,file_key=?3,version=version+1,kind=?5 WHERE id=?4"
-                    };
-                    let mut stmt = t.prepare(sql)?;
-                    if is_container {
-                        stmt.execute(params![new_name, new_name.to_uppercase(), k, nid])?;
-                    } else {
-                        stmt.execute(params![new_name, new_name.to_uppercase(), k, nid, kind(&p)])?;
-                    }
-                    dirty = true;
-                }
-                descend |= p.is_dir();
-            }
-            if st != state {
-                t.execute(
-                    "UPDATE nodes SET state=?,version=version+1 WHERE id=?",
-                    params![st, nid],
-                )?;
-                t.execute("DELETE FROM issues WHERE node_id=?", [&nid])?;
-                if st != "ok" {
-                    t.execute(
-                        "INSERT INTO issues VALUES(?,?,'self',?,?, '[]')",
-                        params![
-                            id(),
-                            nid,
-                            if st == "conflict" { "replaced" } else { st },
-                            "文件或伴生目录已变化，请核对原位置"
-                        ],
-                    )?;
-                }
-                dirty = true;
-            }
-            if st == "ok" && descend && mode == "full" {
-                children.push(nid)
-            }
-        }
-        let mut rest = entries.into_values().collect::<Vec<_>>();
-        rest.sort_by_cached_key(|(p, _)| {
-            (
-                !p.is_dir(),
-                p.file_name().unwrap_or_default().to_os_string(),
-            )
-        });
-        for (p, _) in rest {
-            let nid = id();
-            add(
-                &t,
-                &nid,
-                uid,
-                &p,
-                if parent["indexMode"] == "lazy" {
-                    "lazy"
-                } else {
-                    "full"
-                },
-            )?;
-            if p.is_dir() && parent["indexMode"] != "lazy" {
-                children.push(nid)
-            }
-            dirty = true;
-        }
-        let scan = if incomplete { "incomplete" } else { "complete" };
-        if dirty || parent["scan"] != scan {
-            t.execute("UPDATE nodes SET scan=? WHERE id=?", params![scan, uid])?;
-            bump(&t, uid)?;
-        }
-        t.commit()?;
-        Ok(children)
     }
 }
