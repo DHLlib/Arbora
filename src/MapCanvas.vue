@@ -221,6 +221,23 @@ async function beginStagedCreate(node:NodeView,card:StagedDraft){
   creatingCards.add(card.id)
   const session=store.session.sessionId
   try{
+   // A compact draft already has everything needed to create the file. Only
+   // mount the editor when the user is already editing it or the commit needs
+   // an inline correction, such as a duplicate name.
+   if(note.value?.draft?.id!==card.id){
+    const raw=card.title.trim(), name=(raw.toLowerCase().endsWith('.txt')?raw.slice(0,-4):raw).trim()
+    if(name){
+     const result=await commitCreate(parent.nodeId,{kind:'text',title:name,text:card.text})
+     if(result.stale)return
+     if(!result.failed){
+      removeCard(card.id)
+      await nextTick()
+      const b=result.created&&boxById.get(result.created.nodeId)
+      if(b)reveal(screen(b),b.w*scale.value)
+      return
+     }
+    }
+   }
    showDraft(card,parent)
    flushDrafts()
    await nextTick()

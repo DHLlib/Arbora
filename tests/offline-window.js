@@ -239,9 +239,20 @@
     type('.text-card textarea','连线前写好的正文')
     await until(() => query('.note-status')?.textContent.includes('已暂存'),'saved locally')
     if(await invoke('test_draft_exists'))throw Error('draft wrote a file too early')
-    const draftCard=query('.text-card')
-    await link(draftCard)
-    await until(() => !query('.text-card') && labels.has('空白新建'), 'link writes draft without confirmation')
+    // Collapse the unlinked draft into its compact canvas card. Linking that
+    // card must commit directly without briefly opening the editor again.
+    query('.text-card button[aria-label="收起文本卡片"]').click()
+    await until(() => !query('.text-card') && query('.pending-card[data-kind=text]'), 'collapse unlinked text')
+    let editorAppeared=false
+    const draftWatch=new MutationObserver(() => { if(query('.text-card')) editorAppeared=true })
+    draftWatch.observe(document.body,{subtree:true,childList:true})
+    const compactDraft=Array.from(document.querySelectorAll('.pending-card[data-kind=text]')).find(el => el.innerText.includes('空白新建'))
+    if(!compactDraft) throw Error('lost compact unlinked text')
+    await link(compactDraft)
+    await until(() => labels.has('空白新建'), 'link writes draft without confirmation')
+    await sleep(40)
+    draftWatch.disconnect()
+    if(editorAppeared || query('.text-card')) throw Error('linked compact draft reopened the editor')
     if(query('.modal') || !await invoke('test_draft_exists'))throw Error('link should create the file directly')
     result.unlinkedText=true
     await openMenu('资料地址')

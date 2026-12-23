@@ -114,7 +114,10 @@ fn offline_window() {
                 let p = st.project.as_ref().unwrap();
                 assert!(p.root.ends_with("canvas-test"));
                 if invoke.message.command() == "test_draft_exists" {
-                    invoke.resolver.resolve(p.root.join("空白新建.txt").exists());
+                    let dest = p.root.join("空白新建.txt");
+                    invoke.resolver.resolve(
+                        fs::read_to_string(dest).map(|text| text == "连线前写好的正文").unwrap_or(false),
+                    );
                 } else {
                     let dest = p.root.join("已重命名.txt");
                     assert_eq!(fs::read_to_string(&dest).unwrap(), "新建正文");
