@@ -176,14 +176,18 @@ kbd { font: 10px "Segoe UI", sans-serif; padding: 2px 5px; border: 1px solid var
 }
 .pending-count { top: 22px; left: 116px; height: 29px; padding: 0 10px; gap: 6px; color: var(--brand); font-size: 12px; }
 .pending-count svg { width: 14px; }
-.detail-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 24px; }
+.detail-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .node-type { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--brand); background: var(--soft); border-radius: 6px; padding: 5px 8px; }.node-type svg { width: 14px; height: 14px; }
 .field-label { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; font-weight: 600; margin: 17px 0 8px; }
-.title-editor { display: flex; border-bottom: 1px solid var(--line); padding-bottom: 7px; }
-.title-editor input { flex: 1; min-width: 0; border: 0; color: var(--ink); background: transparent; font-size: 20px; font-weight: 650; }
-.title-editor button { border: 0; background: none; color: var(--brand); display: grid; place-items: center; }.title-editor svg { width: 16px; }
 .text-button { align-self: flex-start; background: none; border: 0; color: var(--brand); padding: 8px 0; font-size: 11px; }
-.file-meta { margin: 19px 0 14px; display: grid; gap: 6px; }.file-meta > span { font-size: 10px; color: var(--muted); }.file-meta b, .file-meta button { font-size: 12px; font-weight: 500; word-break: break-all; text-align: left; }.file-meta button { border: 0; padding: 0; background: none; display: flex; align-items: center; gap: 5px; }.file-meta button svg { width: 12px; color: var(--muted); }
+.file-meta { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
+.file-meta .detail-name { flex: 1; margin: 0; font-size: 20px; white-space: pre-wrap; }
+.rename-button { flex: none; gap: 5px; min-height: 32px; padding: 0 10px; color: var(--brand); font-size: 12px; }
+.rename-button svg { width: 14px; }
+.legacy-title { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: baseline; margin: -6px 0 12px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.legacy-title-value { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.clear-legacy-title { align-self: baseline; padding: 4px 0; color: inherit; }
+.clear-legacy-title:hover:not(:disabled) { color: var(--ink); text-decoration: underline; }
 .companion-note, .notice { background: var(--soft); border-radius: 8px; padding: 11px 12px; color: var(--muted); font-size: 11px; line-height: 1.65; }
 .companion-note { display: flex; align-items: flex-start; gap: 6px; }.companion-note svg { width: 14px; margin-top: 2px; }.companion-note b { color: var(--ink); font-weight: 500; }
 .attach-link { display: flex; align-items: center; gap: 5px; }.attach-link svg { width: 13px; }
@@ -203,7 +207,7 @@ kbd { font: 10px "Segoe UI", sans-serif; padding: 2px 5px; border: 1px solid var
 .modal-backdrop { position: fixed; inset: 0; z-index: 80; display: grid; place-items: center; padding: 25px; background: #17162570; backdrop-filter: blur(5px); }
 .modal { width: min(520px,100%); max-height: 90vh; overflow-y: auto; position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 30px; box-shadow: 0 25px 100px #11112640; }
 .modal-close { position: absolute; right: 16px; top: 16px; width: 30px; height: 30px; display: grid; place-items: center; background: none; border: 0; border-radius: 7px; color: var(--muted); }.modal-close:hover { background: var(--soft); }.modal-close svg { width: 16px; }
-.modal h2 { margin: 0 0 10px; font-size: 23px; letter-spacing: -.5px; }.modal-subtitle { color: var(--muted); font-size: 12px; margin: 0 0 17px; }
+.modal h2 { margin: 0 0 10px; font-size: 23px; letter-spacing: -.5px; overflow-wrap: anywhere; }.modal-subtitle { color: var(--muted); font-size: 12px; margin: 0 0 17px; }
 .modal-icon { display: grid; place-items: center; width: 45px; height: 45px; border-radius: 13px; background: var(--soft); color: var(--brand); margin-bottom: 20px; }.modal-icon svg { width: 22px; height: 22px; }
 .modal-primary { width: 100%; margin-top: 22px; min-height: 42px; }.modal-primary svg { width: 16px; }
 .path-display { background: var(--soft); border: 1px solid var(--line); border-radius: 8px; padding: 12px; font-size: 12px; word-break: break-all; margin: 19px 0; }

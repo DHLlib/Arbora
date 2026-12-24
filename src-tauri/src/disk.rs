@@ -156,14 +156,22 @@ pub fn normal(p: &Path) -> R<fs::Metadata> {
     Ok(m)
 }
 pub fn key(p: &Path) -> R<String> {
+    opened_key(&identity_handle(p)?)
+}
+pub(crate) fn identity_handle(p: &Path) -> R<File> {
     normal(p)?;
-    let f = File::options()
+    Ok(File::options()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(p)?;
+        .open(p)?)
+}
+pub(crate) fn opened_key(f: &File) -> R<String> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error().into());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return err("UNSAFE_LINK", "不能处理符号链接或目录联接");
     }
     Ok(handle_key(&info))
 }
@@ -198,17 +206,6 @@ pub fn entry_kind(p: &Path, directory: bool) -> &'static str {
         "pptx" => "pptx",
         "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" => "image",
         _ => "file",
-    }
-}
-pub fn title(n: &str, k: &str) -> String {
-    if k == "directory" {
-        n.into()
-    } else {
-        Path::new(n)
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string()
     }
 }
 pub fn unique(p: &Path, allow: bool) -> R<PathBuf> {
@@ -290,20 +287,18 @@ pub fn create(path: &Path, d: &V) -> R<()> {
     f.sync_all()?;
     Ok(())
 }
-pub fn read(p: &Path) -> R<(V, bool, bool)> {
+fn decode(p: &Path, data: &[u8], file_key: String) -> R<(V, bool, bool)> {
     use std::hash::{DefaultHasher, Hasher};
     let k = kind(p);
     if !matches!(k, "text" | "url") {
         return err("UNSUPPORTED_CONTENT", "请用系统应用打开");
     }
-    let mut data = Vec::new();
-    File::open(p)?.take(2097153).read_to_end(&mut data)?;
     if data.len() > 2097152 {
         return err("UNSUPPORTED_CONTENT", "文件超过 2 MiB");
     }
     let mut hash = DefaultHasher::new();
-    hash.write(&data);
-    let raw = std::str::from_utf8(&data)
+    hash.write(data);
+    let raw = std::str::from_utf8(data)
         .map_err(|_| Fault("UNSUPPORTED_CONTENT", "只支持 UTF-8 文件".into()))?;
     let text = raw.trim_start_matches('\u{feff}');
     let content = if k == "url" {
@@ -316,12 +311,45 @@ pub fn read(p: &Path) -> R<(V, bool, bool)> {
         json!({"kind":"text","text":text})
     };
     Ok((
-        json!({"content":content,"contentVersion":format!("{}-{:x}",key(p)?,hash.finish())}),
+        json!({"content":content,"contentVersion":format!("{}-{:x}",file_key,hash.finish())}),
         raw != text,
         raw.contains("\r\n"),
     ))
 }
-pub fn save(p: &Path, d: &V) -> R<V> {
+pub fn read(p: &Path) -> R<(V, bool, bool)> {
+    if !matches!(kind(p), "text" | "url") {
+        return err("UNSUPPORTED_CONTENT", "请用系统应用打开");
+    }
+    let file = File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+    let file_key = opened_key(&file)?;
+    let mut data = Vec::new();
+    file.take(2097153).read_to_end(&mut data)?;
+    decode(p, &data, file_key)
+}
+fn save_repair(detail: &str, error: Fault) -> Fault {
+    Fault(
+        "REPAIR_REQUIRED",
+        format!("内容已保存到磁盘，但{detail}，请重新核对该文件，已保留当前草稿。原因：{}", error.1),
+    )
+}
+pub struct Saved {
+    pub value: V,
+    pub file_key: String,
+}
+#[cfg(test)]
+thread_local! {
+    static FAIL_SAVE_READBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AFTER_SAVE_PERSIST: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> = std::cell::RefCell::new(None);
+}
+#[cfg(test)]
+pub fn fail_next_save_readback() {
+    FAIL_SAVE_READBACK.with(|flag| flag.set(true));
+}
+#[cfg(test)]
+pub fn after_next_save_persist(hook: impl FnOnce(&Path) + 'static) {
+    AFTER_SAVE_PERSIST.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+pub fn save(p: &Path, d: &V) -> R<Saved> {
     let (old, bom, crlf) = read(p)?;
     if d["contentVersion"] != old["contentVersion"] {
         return err("CONTENT_CHANGED", "文件已在外部修改，已保留当前草稿");
@@ -337,11 +365,10 @@ pub fn save(p: &Path, d: &V) -> R<V> {
             .replace("\r\n", "\n")
             .replace('\n', "\r\n"))
     }
+    let mut data = if bom { vec![239, 187, 191] } else { Vec::new() };
+    data.extend(bytes(&c)?);
     let mut t = tempfile::NamedTempFile::new_in(p.parent().ok_or_else(invalid)?)?;
-    if bom {
-        t.write_all(&[239, 187, 191])?
-    }
-    t.write_all(&bytes(&c)?)?;
+    t.write_all(&data)?;
     t.as_file().sync_all()?;
     if t.as_file().metadata()?.len() > 2097152 {
         return err("UNSUPPORTED_CONTENT", "文件超过 2 MiB");
@@ -349,8 +376,33 @@ pub fn save(p: &Path, d: &V) -> R<V> {
     if read(p)?.0 != old {
         return err("CONTENT_CHANGED", "保存前文件已改变");
     }
-    t.persist(p).map_err(|e| e.error)?;
-    Ok(read(p)?.0)
+    let file = t.persist(p).map_err(|e| e.error)?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_SAVE_PERSIST.with(|slot| slot.borrow_mut().take()) {
+        hook(p);
+    }
+    let file_key = opened_key(&file).map_err(|e| save_repair("无法确认文件身份", e))?;
+    let expected = decode(p, &data, file_key.clone())
+        .map_err(|e| save_repair("无法生成保存结果", e))?
+        .0;
+    #[cfg(test)]
+    if FAIL_SAVE_READBACK.with(|flag| flag.replace(false)) {
+        return Err(save_repair(
+            "保存后回读失败",
+            Fault("IO_ERROR", "测试注入的保存后回读失败".into()),
+        ));
+    }
+    // Compare the path's current identity and content with the exact bytes
+    // and handle that were published, including BOM and newline conversion.
+    let (value, _, _) = read(p)
+        .map_err(|e| save_repair("保存后回读失败", e))?;
+    if value != expected {
+        return err(
+            "REPAIR_REQUIRED",
+            "本次内容已写入磁盘，但文件随后被外部替换或改写，请重新核对该文件，已保留当前草稿",
+        );
+    }
+    Ok(Saved { value, file_key })
 }
 // Query only executable paths. A protected system process may not be queryable.
 pub fn reject_running(source: &Path) -> R<()> {

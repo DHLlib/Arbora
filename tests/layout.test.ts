@@ -1,7 +1,22 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {layout,placeholderId} from '../src/layout.ts'
-const n=(id:string,parentId:string|null=null,collapsed=false)=>({nodeId:id,parentId,title:id,collapsed} as any)
+const n=(id:string,parentId:string|null=null,collapsed=false)=>({nodeId:id,parentId,name:id,title:id,collapsed} as any)
+test('layout measures the directory name and full filenames independently of legacy titles',()=>{
+ const root={...n('root'),name:'Project',title:'Old root',titleMode:'custom'}
+ const file={...n('file','root'),name:'report.final.TXT',title:'Alias',titleMode:'custom'}
+ const auto={...n('auto','root'),name:'notes.txt',title:'notes',titleMode:'auto'}
+ const measured:string[]=[]
+ const boxes=layout(root,{root:[file,auto]},name=>{measured.push(name);return name.length*10})
+ assert.deepEqual(measured,['Project','report.final.TXT','notes.txt'])
+ assert.deepEqual(boxes.map(b=>b.w),[144,234,164])
+})
+test('a draft placeholder does not inherit the parent name for measurement',()=>{
+ const root=n('long-parent-name')
+ const [,draft]=layout(root,{},name=>name.length*10,{parentId:root.nodeId,height:60})
+ assert.equal(draft.node.name,'')
+ assert.equal(draft.w,128)
+})
 test('draft occupies a child slot without changing collapse state or indexed children',()=>{
  const root=n('a'),parent=n('b','a',true),sibling=n('c','a')
  const tree={a:[parent,sibling],b:[n('hidden','b')]}

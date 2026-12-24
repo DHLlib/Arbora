@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  AlertTriangle, ArrowLeft, Check, ChevronRight, ExternalLink, File, FilePlus2,
+  AlertTriangle, ArrowLeft, Check, ChevronRight, File, Pencil,
   FileText, Folder, FolderOpen, FolderPlus, Image, Import, Link2, LoaderCircle,
   MapPin, Plus, RefreshCw, Save, Search, Settings, Trash2, X, Info,
 } from 'lucide-vue-next'
@@ -37,7 +37,6 @@ const renameName = ref('')
 const renameConflict = ref<'fail' | 'keepBoth'>('fail')
 const attachCandidates = ref<NodeView[]>([])
 const attachDirectoryId = ref('')
-const titleDraft = ref('')
 const query = ref('')
 const results = ref<SearchResult[]>([])
 const partial = ref(false)
@@ -149,16 +148,8 @@ function addFromMenu(kind: Draft['kind']) {
 function details(node: NodeView) {
   menu.value = undefined
   store.selectedId = node.nodeId
-  titleDraft.value = node.title
   modal.value = 'details'
   void loadContent(node)
-}
-function activate(node: NodeView) {
-  if (node.kind === 'image' || (node.kind === 'text' && !/\.txt$/i.test(node.name))) details(node)
-  else {
-    store.selectedId = node.nodeId
-    void openSelected()
-  }
 }
 async function beginImport(sources: Source[], target?: NodeView) {
   if (!sources.length || !store.project) return
@@ -278,27 +269,18 @@ async function openProjectBin() {
   try { await call('node_open',{...store.target(store.project.root.nodeId),action:'projectBin'}) }
   catch (e:any) { if(e?.code==='NOT_FOUND')store.say('项目回收站为空');else store.report(e) }
 }
-async function saveTitle() {
+async function clearLegacyTitle() {
   const node = store.selected
-  if (!node || !titleDraft.value.trim() || titleDraft.value.trim() === node.title) return
-  await store.guard(async () => {
-    await call('node_title', {
-      ...store.target(node.nodeId), expectedVersion: node.version,
-      titleMode: 'custom', title: titleDraft.value.trim(),
-    })
-    await store.reload()
-    store.say('导图标题已更新，磁盘名称未改变')
-  })
-}
-async function resetTitle() {
-  const node = store.selected
-  if (!node) return
-  await store.guard(async () => {
+  if (node?.titleMode !== 'custom' || selectionGone.value || dirty.value || busy.value) return
+  if (!window.confirm(`清除「${node.name}」的旧标题吗？清除后无法恢复，请先复制需要保留的文字。磁盘名称不会改变。`)) return
+  busy.value = true
+  try {
     await call('node_title', {
       ...store.target(node.nodeId), expectedVersion: node.version, titleMode: 'auto',
     })
     await store.reload()
-  })
+  } catch (error) { store.report(error) }
+  finally { busy.value = false }
 }
 async function loadContent(node?: NodeView) {
   const sequence = ++contentSequence
@@ -342,9 +324,9 @@ async function saveContent() {
     store.say('已保存到磁盘')
   })
 }
-async function openSelected(action: 'open' | 'reveal' = 'open') {
+async function openSelected(action: 'open' | 'reveal') {
   const node = store.selected
-  if (!node) return
+  if (!node || (action === 'open' && node.kind !== 'directory')) return
   await store.guard(() => call('node_open', { ...store.target(node.nodeId), action }))
 }
 async function moveNode(node: NodeView, destination: NodeView) {
@@ -455,7 +437,6 @@ watch(modal, (next, previous) => {
     imageUrl.value = ''
   }
 })
-watch(() => store.selected?.title, value => { titleDraft.value = value ?? '' })
 watch(() => store.project?.revision, (next, previous) => {
   if (next !== previous && query.value.trim()) queueSearch()
 })
@@ -513,7 +494,7 @@ onUnmounted(() => {
       </button>
       <template v-if="store.project">
         <button class="home-link" title="关闭当前项目并返回首页" @click="closeProject"><ArrowLeft :size="15"/>返回首页</button>
-        <div class="project-path"><FolderOpen :size="15"/><span>{{ store.project.root.title }}</span></div>
+        <div class="project-path"><FolderOpen :size="15"/><span :title="store.project.root.name">{{ store.project.root.name }}</span></div>
         <div class="search-box">
           <Search :size="16"/>
           <input ref="searchInput" v-model="query" placeholder="搜索节点" @input="queueSearch" @focus="query && search()">
@@ -522,7 +503,7 @@ onUnmounted(() => {
           <div v-if="results.length || (query && !searching)" class="search-results">
             <button v-for="node in results" :key="node.nodeId" :title="node.relativePath" @click="locate(node)">
               <FileText v-if="node.kind === 'text'"/><Folder v-else-if="node.kind === 'directory'"/><File v-else/>
-              <span><b>{{ node.title }}</b><small>{{ node.relativePath }}</small></span><ChevronRight/>
+              <span><b>{{ node.name }}</b><small>{{ node.relativePath }}</small></span><ChevronRight/>
             </button>
             <p v-if="!results.length">没有匹配的已索引节点</p>
             <small v-if="partial" class="partial">部分目录尚未索引，结果可能不完整</small>
@@ -571,7 +552,7 @@ onUnmounted(() => {
           <div><span class="live-dot"/>思维导图</div>
           <button class="primary small" :disabled="map?.editing" @click="add()"><Plus/>添加子节点</button>
         </div>
-        <MapCanvas ref="map" :connecting="connecting" @open="activate" @move="moveNode" @connect="connectSource" @menu="showMenu"/>
+        <MapCanvas ref="map" :connecting="connecting" @move="moveNode" @connect="connectSource" @menu="showMenu"/>
       </div>
 
     </section>
@@ -579,7 +560,7 @@ onUnmounted(() => {
     <div v-if="menu" ref="menuEl" class="node-menu" role="menu" :aria-label="menu.node?'节点操作':'暂存新建项'"
       :style="{left:menu.x+'px',top:menu.y+'px'}" @contextmenu.prevent
       @keydown.down.prevent="stepMenu(1)" @keydown.up.prevent="stepMenu(-1)" @keydown.tab="menu=undefined">
-      <div v-if="menu.node">新增到 <b>{{ menu.node.title }}</b></div>
+      <div v-if="menu.node" :title="menu.node.name">新增到 <b>{{ menu.node.name }}</b></div>
       <div v-else>暂存新建项</div>
       <button v-for="kind in kinds" :key="kind.id" role="menuitem" :data-kind="kind.id" @click="addFromMenu(kind.id)">
         <component :is="kind.icon"/>{{ kind.name }}<small v-if="kind.ext">{{ kind.ext.slice(1).toUpperCase() }}</small>
@@ -587,8 +568,9 @@ onUnmounted(() => {
       <template v-if="menu.node">
       <hr>
       <button role="menuitem" class="node-details" @click="details(menu.node)"><Info/>节点详情</button>
+      <button v-if="menu.node.kind==='directory'" role="menuitem" @click="menu=undefined;openSelected('open')"><FolderOpen/>打开文件夹</button>
       <button role="menuitem" @click="menu=undefined;openSelected('reveal')"><MapPin/>定位文件</button>
-      <button v-if="menu.node.parentId" role="menuitem" @click="menu=undefined;rename()"><FilePlus2/>重命名</button>
+      <button v-if="menu.node.parentId" role="menuitem" @click="menu=undefined;rename()"><Pencil/>重命名</button>
       <button v-if="menu.node.parentId" role="menuitem" class="menu-trash" @click="menu=undefined;requestTrash()"><Trash2/>移入回收站</button>
       </template>
     </div>
@@ -613,13 +595,15 @@ onUnmounted(() => {
           <div class="detail-head">
             <span class="node-type"><Folder v-if="store.selected.kind==='directory'"/><Link2 v-else-if="store.selected.kind==='url'"/><FileText v-else/>{{ kindNames[store.selected.kind] }}</span>
           </div>
-          <label class="field-label" for="node-title">导图标题</label>
-          <div class="title-editor">
-            <input id="node-title" v-model="titleDraft" maxlength="160" @keyup.enter="saveTitle">
-            <button title="保存标题" :disabled="!titleDraft.trim() || titleDraft.trim()===store.selected.title" @click="saveTitle"><Check/></button>
+          <div class="file-meta">
+            <h2 class="detail-name">{{ store.selected.name }}</h2>
+            <button v-if="store.selected.parentId" class="secondary rename-button" :disabled="dirty || busy" title="重命名磁盘对象" @click="rename()"><Pencil/>重命名</button>
           </div>
-          <button v-if="store.selected.titleMode==='custom'" class="text-button" @click="resetTitle">恢复为文件名称</button>
-          <div class="file-meta"><span>磁盘名称</span><button v-if="store.selected.parentId" :disabled="dirty" title="重命名磁盘对象" @click="rename()">{{ store.selected.name }}<FilePlus2/></button><b v-else>{{ store.project.root.title }}</b></div>
+          <div v-if="store.selected.titleMode==='custom'" class="legacy-title">
+            <span>旧标题</span>
+            <span class="legacy-title-value">{{ store.selected.title }}</span>
+            <button class="text-button clear-legacy-title" :disabled="dirty || busy" @click="clearLegacyTitle">清除旧标题</button>
+          </div>
           <div v-if="store.selected.container" class="companion-note"><Folder/>子节点保存在 <b>{{ store.selected.container }}</b></div>
           <button v-else-if="store.selected.parentId && store.selected.kind!=='directory'" class="text-button attach-link" :disabled="dirty" @click="openAttach"><Folder/>关联已有目录作为伴生目录</button>
           <template v-if="store.selected.parentId && store.selected.kind==='directory'">
@@ -636,16 +620,16 @@ onUnmounted(() => {
             <input v-else v-model="urlDraft" class="url-editor" type="url" placeholder="https://example.com">
             <button class="primary save-button" :disabled="!dirty" @click="saveContent"><Save/>保存修改 <kbd>Ctrl S</kbd></button>
           </template>
-          <figure v-else-if="imageUrl" class="image-preview"><img :src="imageUrl" :alt="store.selected.title"></figure>
+          <figure v-else-if="imageUrl" class="image-preview"><img :src="imageUrl" :alt="store.selected.name"></figure>
           <div class="detail-actions">
             <button class="secondary" @click="openSelected('reveal')"><MapPin/>定位文件</button>
-            <button class="secondary" @click="openSelected()"><ExternalLink/>{{ store.selected.kind==='url'?'打开链接':'系统打开' }}</button>
+            <button v-if="store.selected.kind==='directory'" class="secondary" @click="openSelected('open')"><FolderOpen/>打开文件夹</button>
           </div>
           <div v-if="store.selected.state!=='ok'" class="state-warning"><AlertTriangle/>此节点与磁盘状态不一致，请先与磁盘核对。</div>
         </template>
 
         <template v-else-if="modal==='import' && currentSource">
-          <span class="modal-icon"><Import/></span><p class="eyebrow">COPY INTO YOUR MAP</p><h2>导入到「{{ parent?.title }}」</h2>
+          <span class="modal-icon"><Import/></span><p class="eyebrow">COPY INTO YOUR MAP</p><h2>导入到「{{ parent?.name }}」</h2>
           <div class="source-card"><Folder v-if="currentSource.kind==='directory'"/><File v-else/><div><b>{{ currentSource.name }}</b><span>{{ currentSource.displayPath }}</span></div></div>
           <div class="notice">复制到此项目，保留原文件。</div>
           <template v-if="currentSource.kind==='directory'">
@@ -661,7 +645,7 @@ onUnmounted(() => {
 
         <template v-else-if="modal==='rename' && store.selected">
           <p class="eyebrow">RENAME ON DISK</p><h2>重命名磁盘对象</h2>
-          <p class="modal-subtitle">保留原扩展名。</p>
+          <p v-if="store.selected.kind!=='directory'" class="modal-subtitle">保留原扩展名。</p>
           <label class="field-label" for="rename-name">新名称</label><input id="rename-name" v-model="renameName" class="modal-input" autofocus :disabled="busy" @keydown.enter="!$event.isComposing && submitRename()">
           <label class="check-line"><input v-model="renameConflict" type="checkbox" true-value="keepBoth" false-value="fail" :disabled="busy">遇到同名项时，自动追加编号</label>
           <button class="primary modal-primary" :disabled="busy || !renameName.trim()" @click="submitRename">确认重命名</button>

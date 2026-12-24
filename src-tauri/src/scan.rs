@@ -167,6 +167,7 @@ impl Scan {
         }
         progress(self.processed)?;
         if dirty {
+            p.resolve_published()?;
             t.execute("UPDATE project SET revision=revision+1", [])?;
         }
         t.commit()?;
@@ -308,6 +309,12 @@ fn reconcile(db: &Connection, task: Task, listing: Listing, pending: &mut Vec<Ta
                     && !e.directory
                     && row.kind == entry_kind(Path::new(&e.name), false)
                     && old.to_uppercase() == e.name.to_uppercase()
+                    // A staged original must not give its branch to an
+                    // unrelated file occupying the old path during recovery.
+                    && !(row.has_issues && db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM issues WHERE node_id=? AND reason='interrupted')",
+                        [&row.uid], |r| r.get::<_, bool>(0),
+                    )?)
                     && previous
                         .as_ref()
                         .is_some_and(|v| !by_identity().contains_key(v));

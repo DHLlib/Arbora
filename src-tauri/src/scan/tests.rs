@@ -270,6 +270,8 @@ fn search_paths_distinguish_duplicate_names_across_pages_and_follow_disk_names()
     paths.sort();
     assert_eq!(paths, [r".\docs", r"Agent-Notice\docs", r"repo\docs"]);
     let query = json!({"query":"自定义名称","limit":10,"cursor":null});
+    assert_eq!(p.page(&query, true).unwrap()["items"], json!([]));
+    let query = json!({"query":"笔记.TXT","limit":10,"cursor":null});
     assert_eq!(p.page(&query, true).unwrap()["items"][0]["relativePath"], r"repo\docs\笔记.txt");
     fs::rename(p.root.join("repo"), p.root.join("新目录")).unwrap();
     complete(&p, Scan::changes(&p, &HashSet::from([p.root.clone()])).unwrap());
@@ -472,10 +474,20 @@ fn reopening_shows_only_the_root_and_its_direct_children() {
     fs::write(root.join("first/second/note.txt"), "content").unwrap();
     let (project, scan) = Project::open_with_scan(root, true).unwrap();
     complete(&project, scan);
-    project
-        .db
-        .execute("UPDATE nodes SET collapsed=0", [])
-        .unwrap();
+    // Deliberately invert v1's saved flags. Never reset them on disk.
+    project.db.execute("UPDATE nodes SET collapsed=(parent_id IS NULL)", []).unwrap();
+    let rev = project.rev().unwrap();
+    let versions = |p: &Project| p.db.query_row(
+        "SELECT sum(version) FROM nodes", [], |r| r.get::<_, i64>(0)
+    ).unwrap();
+    let before = versions(&project);
+    let first = project.page(&json!({"nodeId":project.rid,"cursor":null,"limit":100}), false).unwrap()["items"][0].clone();
+    project.collapse(&first, false).unwrap();
+    project.collapse(&project.get(&project.rid).unwrap(), true).unwrap();
+    assert_eq!(project.get(&project.rid).unwrap()["collapsed"], true);
+    assert_eq!(project.get(first["nodeId"].as_str().unwrap()).unwrap()["collapsed"], false);
+    assert_eq!(project.rev().unwrap(), rev);
+    assert_eq!(versions(&project), before);
     drop(project);
 
     let (project, scan) = Project::open_with_scan(root, false).unwrap();
@@ -493,9 +505,14 @@ fn reopening_shows_only_the_root_and_its_direct_children() {
             |row| row.get(0),
         )
         .unwrap();
-    assert!(!root_collapsed);
-    assert_eq!(expanded_descendants, 0);
+    assert!(root_collapsed);
+    assert_eq!(expanded_descendants, 3);
+    assert_eq!(project.get(&project.rid).unwrap()["collapsed"], false);
+    let page = project.page(&json!({"nodeId":project.rid,"cursor":null,"limit":100}), false).unwrap();
+    assert_eq!(page["items"][0]["collapsed"], true);
     complete(&project, scan);
+    assert_eq!(project.rev().unwrap(), rev);
+    assert_eq!(versions(&project), before);
     let first: String = project
         .db
         .query_row(

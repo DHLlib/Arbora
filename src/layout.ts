@@ -10,7 +10,7 @@ export function layout(root:NodeView, children:Record<string,NodeView[]>, measur
   if (draft?.parentId !== n.nodeId) return list
   const items = list.slice()
   const slot = items.length > 6 ? Math.ceil(items.length/2) : items.length
-  items.splice(slot,0,{...n,nodeId:placeholderId,parentId:n.nodeId,collapsed:true,title:''})
+  items.splice(slot,0,{...n,nodeId:placeholderId,parentId:n.nodeId,collapsed:true,name:'',title:''})
   return items
  }
  const order:Box[] = [], heights=new Map<string,number>(), seen=new Set<string>()
@@ -20,7 +20,7 @@ export function layout(root:NodeView, children:Record<string,NodeView[]>, measur
   if(seen.has(n.nodeId)) continue
   seen.add(n.nodeId)
   const editor=expanded?.nodeId===n.nodeId ? expanded : undefined
-  const w=editor?.width ?? Math.min(292,Math.max(128,Math.ceil(measure(n.title))+74))
+  const w=editor?.width ?? Math.min(292,Math.max(128,Math.ceil(measure(n.name))+74))
   const h=editor?.height ?? (n.nodeId===placeholderId&&draft?draft.height:n.parentId?44:52)
   order.push({...item,w,h})
   const list=listFor(n)

@@ -2,6 +2,7 @@ use crate::{disk::*, scan::Scan};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value as V};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
     os::windows::io::{FromRawHandle, OwnedHandle},
@@ -13,6 +14,8 @@ pub struct Project {
     pub session: String,
     pub rid: String,
     pub project_id: String,
+    // Owned by this open project only. The service already serializes access.
+    expanded: RefCell<HashSet<String>>,
     _lock: OwnedHandle,
 }
 // A project can be opened from different portable copies, with different
@@ -40,7 +43,7 @@ fn reserve_project(root: &Path) -> R<OwnedHandle> {
 }
 // Keep the original IDs, titles and file keys for recovery. An ignored warning
 // still describes a missing path. Losing a companion hides its children only.
-const COLUMNS: &str = "SELECT id,parent_id,name,kind,custom_title,container,version,state,collapsed,index_mode,scan,
+const COLUMNS: &str = "SELECT id,parent_id,name,kind,custom_title,container,version,state,index_mode,scan,
     CASE WHEN EXISTS (SELECT 1 FROM issues WHERE node_id=n.id AND reason='missing')
          THEN 0 ELSE (SELECT count(*) FROM nodes c WHERE c.parent_id=n.id
               AND NOT EXISTS (SELECT 1 FROM issues WHERE node_id=c.id AND part='self' AND reason='missing'))
@@ -51,24 +54,6 @@ const HIDDEN: &str = "WITH RECURSIVE hidden(id) AS (
           WHERE i.part='container' AND i.reason='missing'
     UNION SELECT n.id FROM nodes n JOIN hidden h ON h.id=n.parent_id
 )";
-fn view(r: &rusqlite::Row, root: &Path) -> rusqlite::Result<V> {
-    let n: String = r.get(2)?;
-    let k: String = r.get(3)?;
-    let label: Option<String> = r.get(4)?;
-    let auto = if n == "." {
-        name(root).unwrap_or_else(|_| root.display().to_string())
-    } else {
-        title(&n, &k)
-    };
-    let scan: String = r.get(10)?;
-    Ok(
-        json!({"nodeId":r.get::<_,String>(0)?,"parentId":r.get::<_,Option<String>>(1)?,"name":n,"kind":k,
- "title":label.as_ref().unwrap_or(&auto),"titleMode":if label.is_some(){"custom"}else{"auto"},
- "container":r.get::<_,Option<String>>(5)?,"version":r.get::<_,i64>(6)?,"state":r.get::<_,String>(7)?,
- "collapsed":r.get::<_,bool>(8)?,"indexMode":r.get::<_,String>(9)?,"scan":scan,
- "childCount":if scan=="complete"{Some(r.get::<_,i64>(11)?)}else{None}}),
-    )
-}
 pub fn add(db: &Connection, uid: &str, parent: &str, p: &Path, mode: &str) -> R<()> {
     let n = name(p)?;
     safe(&n)?;
@@ -82,6 +67,22 @@ pub fn bump(db: &Connection, uid: &str) -> R<()> {
     db.execute("UPDATE nodes SET version=version+1 WHERE id=?", [uid])?;
     db.execute("UPDATE project SET revision=revision+1", [])?;
     Ok(())
+}
+// A v1 request may echo the existing title. Never accept a new alias, or
+// silently apply a different one from an old edit session.
+pub(crate) fn validate_legacy_title(node: &V, d: &V) -> R<()> {
+    match field(d, "titleMode")? {
+        "auto" => Ok(()),
+        "custom" => {
+            let title = field(d, "title")?;
+            if node["titleMode"] == "custom" && node["title"] == title {
+                Ok(())
+            } else {
+                err("FORBIDDEN", "只支持真实文件名，不能新增或修改旧标题")
+            }
+        }
+        _ => Err(invalid()),
+    }
 }
 pub fn validate(db: &Connection) -> R<()> {
     if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != 0x464D4E44
@@ -199,6 +200,7 @@ impl Project {
             db,
             root,
             session: id(),
+            expanded: RefCell::new(HashSet::from([rid.clone()])),
             rid,
             project_id,
             _lock: lock,
@@ -211,7 +213,15 @@ impl Project {
                 })?;
         if old.as_deref() != Some(root_key.as_str()) {
             let t = this.db.unchecked_transaction()?;
-            t.execute("UPDATE nodes SET file_key=NULL,container_file_key=NULL", [])?;
+            // A copied project cannot prove that an interrupted operation's
+            // original was restored simply because the name matches.
+            t.execute(
+                "UPDATE nodes SET file_key=NULL,container_file_key=NULL WHERE id NOT IN (
+                 SELECT json_extract(steps_json,'$.nodeId') FROM operations
+                 WHERE phase IN ('prepared','diskApplied','needsRepair')
+                 AND json_type(steps_json,'$.nodeId')='text')",
+                [],
+            )?;
             t.execute(
                 "UPDATE nodes SET file_key=? WHERE id=?",
                 params![root_key, this.rid],
@@ -219,19 +229,17 @@ impl Project {
             t.commit()?;
         }
         if !bind {
-            remove_legacy_owner_files(&this.db)?;
-            // Open every map at its root and first row of children. Old indexes
-            // can retain expanded descendants from an earlier session.
-            let tx = this.db.unchecked_transaction()?;
-            let changed = tx.execute(
-                "UPDATE nodes SET collapsed=(id != ?1),version=version+1
-                 WHERE collapsed != (id != ?1)",
-                [&this.rid],
-            )?;
-            if changed > 0 {
-                tx.execute("UPDATE project SET revision=revision+1", [])?;
+            // Performance tests can open a private copy of the index against
+            // a real directory. Only the live project may restore staged items.
+            if index == dir.join(".filemind") {
+                this.recover_pending()?;
+                // A failed maintenance batch can be retried on the next open.
+                // It must not block access to the map or pending repairs.
+                if let Err(error) = this.prune_finished_operations() {
+                    eprintln!("清理已结束操作失败，将在下次打开时重试 ({})", error.0);
+                }
             }
-            tx.commit()?;
+            remove_legacy_owner_files(&this.db)?;
         }
         let mut scan = Scan::start(&this, &this.rid)?;
         // Never publish a stale root listing after offline changes. Descendants
@@ -244,10 +252,61 @@ impl Project {
             .db
             .query_row("SELECT revision FROM project", [], |r| r.get(0))?)
     }
+    fn view(&self, r: &rusqlite::Row) -> rusqlite::Result<V> {
+        let uid: String = r.get(0)?;
+        // The root's "." belongs only to the relative on-disk map.
+        let filename: String = if uid == self.rid {
+            name(&self.root).unwrap_or_else(|_| self.root.display().to_string())
+        } else {
+            r.get(2)?
+        };
+        let legacy: Option<String> = r.get(4)?;
+        let scan: String = r.get(9)?;
+        Ok(json!({
+            "nodeId":uid, "parentId":r.get::<_,Option<String>>(1)?,
+            "name":filename, "kind":r.get::<_,String>(3)?,
+            "title":legacy.as_ref().unwrap_or(&filename),
+            "titleMode":if legacy.is_some(){"custom"}else{"auto"},
+            "container":r.get::<_,Option<String>>(5)?, "version":r.get::<_,i64>(6)?,
+            "state":r.get::<_,String>(7)?, "collapsed":!self.expanded.borrow().contains(&uid),
+            "indexMode":r.get::<_,String>(8)?, "scan":scan,
+            "childCount":if scan=="complete"{Some(r.get::<_,i64>(10)?)}else{None}
+        }))
+    }
+    pub(crate) fn set_expanded(&self, uid: &str, expanded: bool) {
+        if expanded {
+            self.expanded.borrow_mut().insert(uid.to_owned());
+        } else {
+            self.expanded.borrow_mut().remove(uid);
+        }
+    }
+    pub(crate) fn collapse(&self, node: &V, collapsed: bool) -> R<()> {
+        let uid = field(node, "nodeId")?;
+        // Reconcile one level on expansion even if notifications haven't
+        // arrived yet. Only the scan may advance the map revision.
+        if !collapsed && node["state"] == "ok" && node["indexMode"] != "entryOnly"
+            && (node["kind"] == "directory" || node["container"].is_string())
+        {
+            Scan::start(self, uid)?.batch(self, true, |_| Ok(()))?;
+        }
+        self.set_expanded(uid, !collapsed);
+        Ok(())
+    }
+    pub(crate) fn legacy_title(&self, node: &V, d: &V) -> R<()> {
+        validate_legacy_title(node, d)?;
+        if d["titleMode"] == "auto" && node["titleMode"] == "custom" {
+            let uid = field(node, "nodeId")?;
+            let t = self.db.unchecked_transaction()?;
+            t.execute("UPDATE nodes SET custom_title=NULL WHERE id=?", [uid])?;
+            bump(&t, uid)?;
+            t.commit()?;
+        }
+        Ok(())
+    }
     pub fn get(&self, uid: &str) -> R<V> {
         self.db
             .query_row(&format!("{COLUMNS} WHERE id=?"), [uid], |r| {
-                view(r, &self.root)
+                self.view(r)
             })
             .optional()?
             .ok_or_else(|| Fault("NOT_FOUND", "节点不存在，请刷新".into()))
@@ -342,17 +401,26 @@ impl Project {
             return err("STALE_VERSION", "该节点已更新，请刷新");
         }
         let path = self.path(uid)?;
-        let mut value = save(&path, d)?;
-        let t = self.db.unchecked_transaction()?;
-        t.execute(
-            "UPDATE nodes SET file_key=? WHERE id=?",
-            params![key(&path)?, uid],
-        )?;
-        bump(&t, uid)?;
-        t.commit()?;
-        value["node"] = self.get(uid)?;
-        value["revision"] = json!(self.rev()?);
-        Ok(value)
+        let saved = save(&path, d)?;
+        let mut value = saved.value;
+        (|| {
+            let t = self.db.unchecked_transaction()?;
+            t.execute(
+                "UPDATE nodes SET file_key=? WHERE id=?",
+                params![saved.file_key, uid],
+            )?;
+            bump(&t, uid)?;
+            t.commit()?;
+            value["node"] = self.get(uid)?;
+            value["revision"] = json!(self.rev()?);
+            Ok(value)
+        })()
+        .map_err(|e: Fault| {
+            Fault(
+                "REPAIR_REQUIRED",
+                format!("内容已保存到磁盘，但索引更新或保存结果读取失败，请重新核对该文件，已保留当前草稿。原因：{}", e.1),
+            )
+        })
     }
     pub fn container(&self, uid: &str) -> R<Option<PathBuf>> {
         let n = self.get(uid)?;
@@ -482,8 +550,8 @@ impl Project {
                 .ok_or_else(|| Fault("CURSOR_STALE", "数据已更新，请重新加载".into()))?
         };
         let (prefix_sql, clause) = if search {
-            (HIDDEN, "WHERE parent_id IS NOT NULL AND (instr(lower(name),lower(?1)) OR instr(lower(custom_title),lower(?1)))
-                AND id NOT IN hidden ORDER BY lower(coalesce(custom_title,name)),id")
+            (HIDDEN, "WHERE parent_id IS NOT NULL AND instr(lower(name),lower(?1))
+                AND id NOT IN hidden ORDER BY lower(name),id")
         } else {
             // A page needs just its ancestor chain, not a traversal of every
             // missing subtree. Filter before applying LIMIT and OFFSET.
@@ -498,7 +566,7 @@ impl Project {
             .db
             .prepare(&format!("{prefix_sql} {COLUMNS} {clause} LIMIT ?2 OFFSET ?3"))?;
         let mut items = stmt
-            .query_map(params![target, limit + 1, offset], |r| view(r, &self.root))?
+            .query_map(params![target, limit + 1, offset], |r| self.view(r))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let cursor = if items.len() > limit as usize {
             items.pop();
@@ -520,3 +588,7 @@ impl Project {
         Ok(page)
     }
 }
+#[cfg(test)]
+mod view_tests;
+#[cfg(test)]
+mod write_tests;

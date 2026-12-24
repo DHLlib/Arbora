@@ -319,6 +319,43 @@
     }
   },
   {
+    "command": "node_collapse",
+    "args": {
+      "request": {
+        "apiVersion": 1,
+        "requestId": "req-expand",
+        "data": {
+          "sessionId": "s1",
+          "nodeId": "l1",
+          "expectedVersion": 3,
+          "collapsed": false
+        }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1,
+      "requestId": "req-expand",
+      "data": {
+        "revision": 12,
+        "node": {
+          "nodeId": "l1",
+          "parentId": "d1",
+          "kind": "url",
+          "title": "论文来源",
+          "titleMode": "custom",
+          "name": "文献.url",
+          "container": "摘录",
+          "version": 3,
+          "state": "ok",
+          "collapsed": false,
+          "childCount": 1,
+          "indexMode": "full",
+          "scan": "complete"
+        }
+      }
+    }
+  },
+  {
     "command": "content_read",
     "args": {
       "request": {

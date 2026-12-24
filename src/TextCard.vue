@@ -43,7 +43,7 @@ const status = computed(() => {
   if (file.value) return dirty.value ? '未保存' : '已保存'
   if (props.localStatus === 'error') return '无法暂存到本机'
   if (props.localStatus === 'saving') return '暂存中…'
-  return props.parent ? '创建到「' + props.parent.title + '」' : '已暂存'
+  return props.parent ? '创建到「' + props.parent.name + '」' : '已暂存'
 })
 const count = computed(() => text.value.length)
 let disposed = false
@@ -175,6 +175,21 @@ async function systemOpen() {
     await store.guard(() => call('node_open', {...target,action:'open'}))
   }
 }
+async function toggleBranch() {
+  const node = file.value
+  if (!node || loading.value || saving.value) return
+  // A view-only toggle keeps the version. A scan during expansion can change
+  // it, so never advance the draft's write version past its original snapshot.
+  saving.value = true
+  try {
+    const updated = await store.toggle(node)
+    if (updated.version !== node.version) flagConflict()
+    else file.value = updated
+  } catch (e:any) {
+    if (e?.code === 'STALE_VERSION') flagConflict()
+    else throw e
+  } finally { saving.value = false }
+}
 function hotkey(e:KeyboardEvent) {
   if (e.isComposing || e.keyCode === 229) return
   if (e.key === 'Escape') { e.preventDefault(); minimize() }
@@ -190,7 +205,7 @@ function hotkey(e:KeyboardEvent) {
 function reloadFile() {
   if (!dirty.value || window.confirm('放弃当前修改，重新读取磁盘文件吗？')) void readFile()
 }
-defineExpose({save, minimize, dirty, saving, hotkey})
+defineExpose({save, minimize, dirty, saving, hotkey, toggleBranch})
 </script>
 <template>
   <section class="text-card" :class="{snap}" :data-mode="node?'file':parent?'create':'draft'"

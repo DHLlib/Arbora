@@ -3,23 +3,28 @@ import {onMounted,onUnmounted,ref,watch,nextTick,reactive,computed,shallowRef} f
 import {Minus,Plus,Scan,ChevronRight,File,Folder,X,LocateFixed,ChevronDown,LoaderCircle} from 'lucide-vue-next'
 import {useMind} from './store'
 import TextCard from './TextCard.vue'
+import FileCard from './FileCard.vue'
 import {layout,placeholderId,type Box} from './layout'
 import {kinds} from './nodeKinds'
 import type {NodeView,Source,Draft,IndexMode} from '../contracts/v1/ipc'
 import {placeCards,cardWidth,cardHeight,defaultDraftTitle,httpUrl,isTextDraft,restoreTextDrafts,type TextDraft,type Point,type Card,type StagedDraft} from './staging'
 const store=useMind()
 defineProps<{connecting:string}>()
-const emit=defineEmits<{open:[NodeView],move:[NodeView,NodeView],connect:[NodeView,Source,IndexMode],menu:[NodeView|undefined,number,number]}>()
+const emit=defineEmits<{move:[NodeView,NodeView],connect:[NodeView,Source,IndexMode],menu:[NodeView|undefined,number,number]}>()
 const canvas=ref<HTMLCanvasElement>(),scale=ref(1),hover=ref(''),dragging=ref(false)
 const view=reactive({x:0,y:0})
 const cards=ref<Card[]>([])
 const textCard=ref<InstanceType<typeof TextCard>>()
 const note=ref<{node?:NodeView; draft?:TextDraft; parent?:NodeView; anchor:Point}>()
 const noteBox=shallowRef<Box>()
+const previewNode=computed(()=>{
+ const node=noteBox.value?.node??note.value?.node
+ return node && !(node.kind==='text' && /\.txt$/i.test(node.name)) ? node : undefined
+})
 const viewport=reactive({width:0,height:0})
 const draftKey='filemind.text-drafts.v1.'+store.project!.projectId
 const localStatus=ref<'saving'|'saved'|'error'>('saved')
-let persistTimer=0,clickTimer=0,storageBlocked=false
+let persistTimer=0,storageBlocked=false
 try { cards.value=restoreTextDrafts(localStorage.getItem(draftKey)) }
 catch { storageBlocked=true; localStatus.value='error'; store.say('本地草稿无法读取，已保留原始数据') }
 function flushDrafts(){
@@ -75,6 +80,15 @@ const title=ref(''),address=ref(''),problem=ref(''),saving=ref(false)
 const editorWidth=318
 const noteWidth=()=>Math.min(368,Math.max(1,width-32))
 const noteHeight=248
+const cardPort=computed(()=>{
+ const b=noteBox.value
+ if(!b)return
+ const p=screen({x:b.x+b.w,y:b.y})
+ const create=b.node.childCount===0
+ return {style:{left:p.x+'px',top:p.y+'px',color:colors[b.color]},
+   label:create?'新建子节点':b.node.collapsed?'展开下级':'收起下级',
+   glyph:create?'+':b.node.collapsed?'›':'−'}
+})
 const notePosition=computed(()=>{
  const n=note.value
  if(!n)return
@@ -136,7 +150,11 @@ function openNote(box:Box){
  noteBox.value=box
  note.value={node:box.node,anchor:{x:box.x,y:box.y}}
 }
-function cancelClick(){window.clearTimeout(clickTimer);clickTimer=0}
+async function saveAndCloseCard(){
+ if(textCard.value)return textCard.value.save(true)
+ closeNote()
+ return true
+}
 
 function reveal(point:Point,w:number){
  const dx=Math.min(width-w-24,Math.max(24,point.x))-point.x
@@ -279,7 +297,11 @@ async function beginCreate(node:NodeView,kind:Draft['kind']='directory',card?:St
 }
 function discard(){
  if(busy.value)return
- if(note.value){textCard.value?.minimize();return}
+ if(note.value){
+   if(textCard.value)textCard.value.minimize()
+   else closeNote()
+   return
+ }
  draftParent.value=''
  linkedDraft.value=undefined
  urlOnly.value=false
@@ -415,7 +437,8 @@ function render(now:number){
    view.x+=motion.dx*(progress-motion.progress)
    view.y+=motion.dy*(progress-motion.progress)
    motion.progress=progress
-   if(expandedId)noteBox.value={...boxById.get(expandedId)!}
+   const expanded=boxById.get(expandedId)
+   if(expanded)noteBox.value={...expanded}
    if(t<1)paint()
    else motion=undefined
  }
@@ -512,8 +535,17 @@ function draw(){
  }
  c.font='600 14px "Microsoft YaHei UI", sans-serif'
  c.fillStyle=n.state!=='ok'?'#e16954':root?'#fff':v('ink')
- let s=n.title
- if(c.measureText(s).width>w-57){s=s.slice(0,30);while(s.length&&c.measureText(s+'…').width>w-57)s=s.slice(0,-1);s+='…'}
+ let s=n.name
+ if(c.measureText(s).width>w-57){
+   const dot=s.lastIndexOf('.')
+   const ext=n.kind!=='directory'&&dot>0?s.slice(dot):''
+   // Leave room for the beginning of the name even with an unusually long suffix.
+   const keepExt=ext&&c.measureText('…'+ext).width<=(w-57)/2
+   const suffix=keepExt?'…'+ext:'…'
+   const prefix=Array.from(keepExt?s.slice(0,dot):s).slice(0,30)
+   while(prefix.length&&c.measureText(prefix.join('')+suffix).width>w-57)prefix.pop()
+   s=prefix.join('')+suffix
+ }
  c.fillText(s,x+46,y+5)
  if(n.childCount!==0||active||cards.value.length){
  c.lineWidth=1.3;rounded(x+w-10,y-10,20,20,10,v('panel'),col)
@@ -540,16 +572,35 @@ function hit(x:number,y:number){
  const a=(x-view.x)/scale.value,b=(y-view.y)/scale.value
  return boxes.find(i=>i.node.nodeId!==placeholderId&&a>=i.x&&a<=i.x+i.w+12&&Math.abs(i.y-b)<i.h/2)
 }
-function openAt(e:MouseEvent){
+// Both pointer releases precede dblclick. Delay the branch action so a double
+// click never moves the target or changes a directory's selection.
+const doubleClickMs=(window as Window & {fileMindDoubleClickMs?:number}).fileMindDoubleClickMs ?? 500
+let pendingClick:{id:string;timer:number}|undefined
+function cancelClick(){
+ window.clearTimeout(pendingClick?.timer)
+ pendingClick=undefined
+}
+function cancelOutsideCanvas(e:PointerEvent){
+ if(e.target!==canvas.value)cancelClick()
+}
+async function activateBody(id:string,double:boolean){
+ const node=boxById.get(id)?.node
+ if(!node||editing.value||busy.value||note.value?.parent)return
+ if(double&&node.kind==='directory')return
+ if(note.value&&!(await saveAndCloseCard()))return
+ const box=boxById.get(id)
+ if(!box)return
+ store.selectedId=id
+ if(double)openNote(box)
+ else if(box.node.childCount!==0&&box.node.indexMode!=='entryOnly'){
+   await store.guard(()=>store.toggle(box.node))
+ }
+}
+function doubleClick(e:MouseEvent){
+ if(e.button!==0||!pendingClick)return
+ const {id}=pendingClick
  cancelClick()
- if(blocking.value||busy.value)return
- if(note.value)closeNote()
- const p=local(e),box=hit(p.x,p.y)
- if(!box||Math.hypot(world(p).x-box.x-box.w,world(p).y-box.y)<=13)return
- store.selectedId=box.node.nodeId
- if(box.node.childCount!==0&&box.node.indexMode!=='entryOnly'){
-   void store.guard(()=>store.toggle(box.node))
- }else emit('open',box.node)
+ void activateBody(id,true)
 }
 function local(e:MouseEvent){
  const rect=canvas.value!.getBoundingClientRect()
@@ -559,20 +610,20 @@ async function context(e:MouseEvent){
  cancelClick()
  cancel()
  if(editing.value||busy.value)return
- if(note.value&&!(await textCard.value?.save(true)))return
  const {x,y}=local(e),box=hit(x,y)
+ if(note.value&&!(await saveAndCloseCard()))return
  emit('menu',box?.node,e.clientX,e.clientY)
 }
-function down(e:PointerEvent,card?:Card){
+function down(e:PointerEvent,card?:Card,port=false){
  if(e.button!==0||start||busy.value)return
  cancelClick()
- const p=local(e),box=card?undefined:hit(p.x,p.y)
+ const p=local(e),box=card?undefined:port?noteBox.value:hit(p.x,p.y)
  if(editing.value&&(card||box||saving.value)){
    nameInput.value?.focus()
    return
  }
- const handle=box&&Math.hypot(world(p).x-box.x-box.w,world(p).y-box.y)<=13
- if(box&&!note.value?.node)store.selectedId=box.node.nodeId
+ const handle=port||(box&&Math.hypot(world(p).x-box.x-box.w,world(p).y-box.y)<=13)
+ if(box&&!note.value?.node&&(handle||box.node.kind!=='directory'))store.selectedId=box.node.nodeId
  start={...p,pointer:e.pointerId,origin:{x:card?.x??view.x,y:card?.y??view.y},box,handle,card}
  if(canvas.value?.hasPointerCapture(e.pointerId)===false && e.isTrusted)canvas.value.setPointerCapture(e.pointerId)
 }
@@ -644,6 +695,19 @@ function cancel(){
  start=undefined;dragging.value=false;line.value=undefined
  if(pointer!==undefined&&canvas.value?.hasPointerCapture(pointer))canvas.value.releasePointerCapture(pointer)
 }
+async function usePort(node:NodeView){
+ if(node.nodeId===note.value?.node?.nodeId && node.childCount!==0){
+   if(textCard.value)await store.guard(textCard.value.toggleBranch)
+   else await store.guard(()=>store.toggle(node))
+   return
+ }
+ if(note.value&&!(await saveAndCloseCard()))return
+ const current=findNode(node.nodeId)
+ if(!current)return
+ store.selectedId=current.nodeId
+ if(current.childCount===0)await beginCreate(current)
+ else await store.guard(()=>store.toggle(current))
+}
 async function up(e:PointerEvent){
  if(!start||start.pointer!==e.pointerId)return
  move(e)
@@ -657,9 +721,18 @@ async function up(e:PointerEvent){
    if(!drag&&!box&&!linkedDraft.value)void finish()
    return
  }
+ if(!drag&&box){
+   if(handle)return usePort(box.node)
+   const id=box.node.nodeId
+   pendingClick={id,timer:window.setTimeout(()=>{
+     pendingClick=undefined
+     void activateBody(id,false)
+   },doubleClickMs)}
+   return
+ }
  if(note.value?.node){
    if(drag&&!box)return
-   if(!await textCard.value?.save(true))return
+   if(!await saveAndCloseCard())return
    if(box)store.selectedId=box.node.nodeId
  }
  if(card){
@@ -671,20 +744,6 @@ async function up(e:PointerEvent){
    return
  }
  const node=box.node
- if(!drag){
-   if(note.value)closeNote()
-   if(handle){
-     if(node.childCount===0)void beginCreate(node)
-     else void store.guard(()=>store.toggle(node))
-   }else if(node.kind==='text'&&/\.txt$/i.test(node.name)){
-     // Allow a double click to reach the canvas before mounting the editor.
-     clickTimer=window.setTimeout(()=>{
-       const current=boxById.get(node.nodeId)
-       if(current&&!note.value&&!editing.value&&store.selectedId===node.nodeId)openNote(current)
-     },280)
-   }
-   return
- }
  const link=connection(box,handle,p)
  if(note.value&&note.value.draft?.id!==link.card?.id)closeNote()
  if(link.card?.type==='draft'){
@@ -702,7 +761,8 @@ async function up(e:PointerEvent){
  }
 }
 function escape(e:KeyboardEvent){
- if(note.value&&!e.defaultPrevented){textCard.value?.hotkey(e);return}
+ if(e.key==='Escape')cancelClick()
+ if(textCard.value&&!e.defaultPrevented){textCard.value.hotkey(e);return}
  if(e.key==='Escape'&&!e.isComposing&&e.keyCode!==229){cancel();discard()}
 }
 function wheel(e:WheelEvent){
@@ -723,11 +783,15 @@ watch(()=>[hover.value,store.selectedId,store.appearance,cards.value.length,line
 onMounted(()=>{
  observer.observe(canvas.value!);resize();refresh();fit()
  window.addEventListener('pagehide',flushDrafts)
+ window.addEventListener('pointerdown',cancelOutsideCanvas,true)
+ window.addEventListener('blur',cancelClick)
  window.addEventListener('keydown',escape);window.addEventListener('blur',cancel)
 })
 onUnmounted(()=>{
  cancelClick();flushDrafts()
  window.removeEventListener('pagehide',flushDrafts)
+ window.removeEventListener('pointerdown',cancelOutsideCanvas,true)
+ window.removeEventListener('blur',cancelClick)
  observer.disconnect();cancelAnimationFrame(frame);clearTimeout(expiryTimer)
  window.removeEventListener('keydown',escape);window.removeEventListener('blur',cancel)
 })
@@ -737,8 +801,9 @@ defineExpose({fit,focus,stage,stageDraft,removeSource:removeCard,beginCreate,edi
 <canvas ref="canvas" :style="{cursor:line?'crosshair':dragging?'grabbing':hover?'pointer':'grab'}"
  @wheel.prevent="wheel" @contextmenu.prevent="context" @pointerdown="down($event)" @pointermove="move"
  @pointerup="up" @pointercancel="cancel" @lostpointercapture="cancel" @pointerleave="hover=''"
- @dblclick="openAt"/>
-<TextCard v-if="note" ref="textCard" :key="note.draft?.id??note.node?.nodeId" :style="notePosition"
+ @dblclick="doubleClick"/>
+<FileCard v-if="previewNode" :node="previewNode" :key="previewNode.nodeId" :style="notePosition" @close="closeNote()"/>
+<TextCard v-else-if="note" ref="textCard" :key="note.draft?.id??note.node?.nodeId" :style="notePosition"
  :node="note.node" :draft="note.draft" :parent="note.parent" :local-status="localStatus"
  :snap="!!line&&!!note.draft&&line.target===note.draft.id"
  @edit="editDraft" @close="closeNote" @created="noteCreated" @recover="recoverNote" @flush="flushDrafts"
@@ -766,6 +831,9 @@ defineExpose({fit,focus,stage,stageDraft,removeSource:removeCard,beginCreate,edi
    placeholder="https://example.com" :disabled="saving" @keydown.enter="enter">
  <div v-if="problem" class="draft-error" role="alert">{{problem}}</div>
 </div>
+<button v-if="cardPort&&noteBox" class="card-port" :style="cardPort.style" :title="cardPort.label" :aria-label="cardPort.label"
+ :disabled="busy" @pointerdown.prevent="down($event,undefined,true)" @pointerup="up"
+ @click="!$event.detail&&usePort(noteBox.node)">{{ cardPort.glyph }}</button>
 <svg v-if="line" class="pending-line" aria-hidden="true"><path :d="line.path" :class="{snap:line.target}"/></svg>
 <div v-for="{card,x,y} in positioned" v-show="card.id!==linkedDraft?.id&&card.id!==note?.draft?.id" :key="card.id" class="pending-card"
  :data-kind="card.type==='draft'?card.kind:undefined"
@@ -790,6 +858,12 @@ defineExpose({fit,focus,stage,stageDraft,removeSource:removeCard,beginCreate,edi
 <button v-if="store.selected && store.more[store.selected.nodeId]" class="next float" @click="store.guard(()=>store.page(store.selectedId,true))">加载更多子节点 <ChevronRight/></button>
 </template>
 <style scoped>
+.card-port {
+ position:absolute; z-index:7; transform:translate(-50%,-50%); touch-action:none;
+ width:21px; height:21px; padding:0; border:1.3px solid currentColor; border-radius:50%;
+ background:var(--panel); font:bold 14px Arial;
+}
+.card-port:hover { background:var(--soft); }
 .draft-node .confirm-create { width: auto; padding: 0 7px; white-space: nowrap; color: var(--brand); background: var(--soft); }
 .pending-card[data-kind=text] small {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>

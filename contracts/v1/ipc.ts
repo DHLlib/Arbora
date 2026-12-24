@@ -12,12 +12,15 @@ export interface NodeView {
   nodeId: Id
   parentId: Id | null
   kind: NodeKind
+  /** v1 兼容值。custom 只在详情中用于查看和复制旧标题。 */
   title: string
   titleMode: 'auto' | 'custom'
+  /** 真实名称，含文件扩展名。根为当前打开的目录名。 */
   name: string
   container: string | null
   version: Revision
   state: 'ok' | 'missing' | 'conflict' | 'inaccessible'
+  /** 仅表示当前会话的展开状态，不能据此推断地图版本变化。 */
   collapsed: boolean
   childCount: number | null
   indexMode: IndexMode
@@ -77,6 +80,7 @@ export type ConflictPolicy = 'fail' | 'keepBoth'
 export type Change =
   | { op: 'create'; parentId: Id; draft: Draft; conflict: ConflictPolicy }
   | { op: 'import'; parentId: Id; sourceId: Id; indexMode: IndexMode; conflict: ConflictPolicy }
+  /** 仅 newName 决定磁盘名称。v1 的 title 原样回传，改名保留旧标题。 */
   | { op: 'rename'; nodeId: Id; newName: string; title: Title; conflict: ConflictPolicy }
   | { op: 'move'; nodeId: Id; parentId: Id; beforeId: Id | null; conflict: ConflictPolicy }
   | { op: 'trash'; nodeId: Id }
@@ -163,6 +167,7 @@ export interface Commands {
   nodes_children: Call<Target & PageQuery, Page<NodeView>>
   nodes_search: Call<Session & PageQuery & { query: string }, Page<SearchResult> & { partial: boolean }>
   node_get: Call<Target, NodeResult & { ancestors: Id[] }>
+  /** 仅用于明确清除旧值，新增或更改旧标题返回 FORBIDDEN。 */
   node_title: Call<Versioned & Title, NodeResult>
   node_collapse: Call<Versioned & { collapsed: boolean }, NodeResult>
   node_open: Call<Target & { action: 'open' | 'reveal' | 'projectBin' }, { launched: true }>

@@ -7,10 +7,14 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, WindowEvent};
+
+mod cache;
+mod receipt;
+use cache::{Jobs, ReplayCache};
 
 #[derive(Default)]
 struct Inner {
@@ -18,15 +22,16 @@ struct Inner {
     sources: HashMap<String, (PathBuf, String, Instant)>,
     previews: HashMap<String, (String, bool, Instant)>,
     plans: HashMap<String, Plan>,
-    commits: HashMap<String, V>,
-    receipts: HashMap<String, (String, V, Result<V, V>)>,
+    session_replies: ReplayCache,
+    window_replies: ReplayCache,
     watcher: Option<notify::RecommendedWatcher>,
     manual_scan: Option<(String, String)>,
 }
 #[derive(Clone, Default)]
 struct Service {
     inner: Arc<Mutex<Inner>>,
-    jobs: Arc<Mutex<HashMap<String, V>>>,
+    jobs: Arc<Mutex<Jobs>>,
+    job_changed: Arc<Condvar>,
     root_picker: Arc<Mutex<()>>,
 }
 fn recent_file(app: &AppHandle) -> R<PathBuf> {
@@ -73,6 +78,22 @@ fn active(v: &V) -> bool {
     )
 }
 
+// A content save can wake the watcher just before its follow-up rename.
+// Admit one write behind a scan, keeping the actual writers serialized.
+fn preceding_scan(jobs: &HashMap<String, V>, session: &str, writing: bool) -> R<Option<String>> {
+    let mut scan = None;
+    for (id, job) in jobs {
+        if job["sessionId"] != session || !active(job) {
+            continue;
+        }
+        if !writing || job["op"] != "scan" {
+            return err("INDEX_BUSY", "项目正在处理任务，请稍后重试");
+        }
+        scan = Some(id.clone());
+    }
+    Ok(scan)
+}
+
 fn pick_sources(app: &AppHandle, data: &V) -> R<Vec<PathBuf>> {
     let dialog = rfd::FileDialog::new();
     let dialog = match app.get_webview_window("main") {
@@ -93,6 +114,22 @@ fn pick_sources(app: &AppHandle, data: &V) -> R<Vec<PathBuf>> {
     Ok(selected)
 }
 impl Inner {
+    fn clear_session(&mut self) {
+        self.sources = HashMap::new();
+        self.previews = HashMap::new();
+        self.plans = HashMap::new();
+        self.manual_scan = None;
+        self.session_replies = ReplayCache::default();
+    }
+
+    fn replay(&self, key: &str, cmd: &str, input: &V) -> R<Option<Result<V, V>>> {
+        let bytes = match self.session_replies.get(key)? {
+            Some(bytes) => Some(bytes),
+            None => self.window_replies.get(key)?,
+        };
+        bytes.map(|bytes| receipt::replay(&bytes, cmd, input)).transpose()
+    }
+
     fn issue(&mut self, p: PathBuf) -> R<V> {
         normal(&p)?;
         let source_id = id();
@@ -162,6 +199,7 @@ impl Service {
         plan: Option<Plan>,
         node: String,
         initial: Option<Scan>,
+        watcher: bool,
     ) -> R<V> {
         let jid = id();
         let session = p.session.clone();
@@ -172,18 +210,19 @@ impl Service {
             .map(|v| v.input["op"].clone())
             .unwrap_or(json!("scan"));
         let mut jobs = self.jobs.lock().unwrap();
-        if jobs.values().any(|v| v["sessionId"] == session && active(v)) {
-            return err("INDEX_BUSY", "项目正在处理任务，请稍后重试");
+        let preceding = preceding_scan(&jobs.active, &session, plan.is_some())?;
+        if !watcher {
+            jobs.finished.prepare()?;
         }
         let mut job = json!({"jobId":jid,"sessionId":session,"seq":0,"processed":0,"total":null,"bytesCopied":"0","state":"queued","op":op});
-        jobs.insert(jid.clone(), job.clone());
+        jobs.active.insert(jid.clone(), job.clone());
         drop(jobs);
         let reference = json!({"sessionId":session,"jobId":jid});
         std::thread::spawn(move || {
             let mut last = Instant::now() - Duration::from_secs(1);
             let mut progress = |n: u64, b: u64, commit: bool| -> R<()> {
                 let mut jobs = s.jobs.lock().unwrap();
-                if jobs.get(&jid).is_none_or(|j| j["state"] == "cancelling") {
+                if jobs.active.get(&jid).is_none_or(|j| j["state"] == "cancelling") {
                     return err("IO_ERROR", "任务已取消");
                 }
                 job["processed"] = json!(n);
@@ -192,13 +231,20 @@ impl Service {
                     last = Instant::now();
                     job["seq"] = json!(job["seq"].as_u64().unwrap() + 1);
                     job["state"] = json!(if commit { "committing" } else { "running" });
-                    jobs.insert(jid.clone(), job.clone());
+                    jobs.active.insert(jid.clone(), job.clone());
                     emit(&app, "fm:job-changed", job.clone());
                 }
                 Ok(())
             };
             let mut project_bin = false;
             let result = (|| -> R<(String, i64)> {
+                if let Some(scan) = preceding {
+                    // Do not hold the project lock while waiting for the scan.
+                    let _guard = s.job_changed.wait_while(s.jobs.lock().unwrap(), |jobs| {
+                        jobs.active.contains_key(&scan)
+                            && jobs.active.get(&jid).is_some_and(|job| job["state"] == "queued")
+                    }).unwrap();
+                }
                 progress(0, 0, false)?;
                 let ctx = json!({"sessionId":session});
                 if let Some(plan) = plan {
@@ -236,10 +282,10 @@ impl Service {
             })();
             let should_sync = result.is_err();
             let mut jobs = s.jobs.lock().unwrap();
-            if !jobs.contains_key(&jid) {
+            if !jobs.active.contains_key(&jid) {
                 return;
             }
-            job["seq"] = json!(jobs[&jid]["seq"].as_u64().unwrap_or(0) + 1);
+            job["seq"] = json!(jobs.active[&jid]["seq"].as_u64().unwrap_or(0) + 1);
             match result {
                 Ok((uid, rev)) => {
                     if job["op"] == "trash" {
@@ -249,7 +295,7 @@ impl Service {
                     job["resultNodeId"] = json!(uid);
                     job["revision"] = json!(rev);
                 }
-                Err(_) if jobs[&jid]["state"] == "cancelling" => job["state"] = json!("cancelled"),
+                Err(_) if jobs.active[&jid]["state"] == "cancelling" => job["state"] = json!("cancelled"),
                 Err(e) => {
                     job["state"] = json!(if e.0 == "REPAIR_REQUIRED" {
                         "needsRepair"
@@ -259,8 +305,9 @@ impl Service {
                     job["error"] = e.json();
                 }
             }
-            jobs.insert(jid, job.clone());
+            jobs.finish(jid, &job, watcher);
             drop(jobs);
+            s.job_changed.notify_all();
             if should_sync {
                 let st = s.inner.lock().unwrap();
                 if let Some(p) = st.project.as_ref().filter(|p| p.session == session) {
@@ -343,7 +390,7 @@ impl Service {
                 let Some(p) = st.project.as_ref().filter(|p| p.session == sid) else {
                     return;
                 };
-                if watcher_service.jobs.lock().unwrap().values().any(active) {
+                if !watcher_service.jobs.lock().unwrap().active.is_empty() {
                     drop(st);
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
@@ -357,14 +404,14 @@ impl Service {
                 };
                 let scan = parents.as_ref().and_then(|paths| Scan::changes(p, paths).ok());
                 if !scan.as_ref().is_some_and(Scan::done) {
-                    let _ = watcher_service.spawn(&handle, p, None, p.rid.clone(), scan);
+                    let _ = watcher_service.spawn(&handle, p, None, p.rid.clone(), scan, true);
                 }
                 break;
             }
         });
         let session = p.session.clone();
         if !scan.done() {
-            self.spawn(app, &p, None, p.rid.clone(), Some(scan))?;
+            self.spawn(app, &p, None, p.rid.clone(), Some(scan), false)?;
         }
         st.project = Some(p);
         let mut state =
@@ -415,6 +462,7 @@ impl Service {
                     status = "foreign"
                 }
                 let preview = id();
+                st.previews.retain(|_, v| v.2.elapsed().as_secs() < 120);
                 st.previews
                     .insert(preview.clone(), (sid.into(), bind, Instant::now()));
                 let samples = fs::read_dir(&p)?
@@ -458,6 +506,7 @@ impl Service {
                     .jobs
                     .lock()
                     .unwrap()
+                    .active
                     .values()
                     .filter(|v| active(v) && v["sessionId"] == p.session)
                     .map(|v| v["jobId"].clone())
@@ -474,6 +523,7 @@ impl Service {
                     .jobs
                     .lock()
                     .unwrap()
+                    .active
                     .values()
                     .any(|j| active(j) && j["op"] != "scan")
                 {
@@ -481,11 +531,8 @@ impl Service {
                 }
                 st.watcher = None;
                 st.project = None;
-                st.plans.clear();
-                st.commits.clear();
-                st.receipts.retain(|_, (cmd, _, _)| matches!(cmd.as_str(),
-                    "project_open" | "project_pick_open" | "project_recent_open" | "project_close" | "appearance_set"));
-                self.jobs.lock().unwrap().clear();
+                st.clear_session();
+                *self.jobs.lock().unwrap() = Jobs::default();
                 Ok(json!({"closed":true}))
             }
             "nodes_search" => p.page(d, true),
@@ -527,8 +574,9 @@ impl Service {
             }
             "change_commit" => {
                 let pid = field(d, "planId")?;
-                if let Some(j) = st.commits.get(pid) {
-                    return Ok(j.clone());
+                let commit_key = format!("plan:{pid}");
+                if let Some(j) = st.session_replies.get(&commit_key)? {
+                    return serde_json::from_slice(&j).map_err(|_| invalid());
                 }
                 let plan = st
                     .plans
@@ -539,8 +587,9 @@ impl Service {
                 if accepted.input["op"] == "trash" {
                     accepted.input["allowProjectBin"] = json!(d["allowProjectBin"] == true);
                 }
-                let j = self.spawn(app, p, Some(accepted), String::new(), None)?;
-                st.commits.insert(pid.into(), j.clone());
+                let j = self.spawn(app, p, Some(accepted), String::new(), None, false)?;
+                st.plans.remove(pid);
+                st.session_replies.insert(commit_key, j.to_string().into_bytes());
                 Ok(j)
             }
             "change_unindexed" => {
@@ -583,12 +632,12 @@ impl Service {
             "sync_scan" => {
                 let uid = field(d, "nodeId")?;
                 if let Some((scope, jid)) = &st.manual_scan {
-                    if scope == uid && self.jobs.lock().unwrap().get(jid)
+                    if scope == uid && self.jobs.lock().unwrap().active.get(jid)
                         .is_some_and(|j| j["sessionId"] == p.session && active(j) && j["state"] != "cancelling") {
                         return Ok(json!({"sessionId":p.session,"jobId":jid}));
                     }
                 }
-                let job = self.spawn(app, p, None, uid.into(), None)?;
+                let job = self.spawn(app, p, None, uid.into(), None, false)?;
                 st.manual_scan = Some((uid.into(), field(&job, "jobId")?.into()));
                 Ok(job)
             }
@@ -610,45 +659,16 @@ impl Service {
                         if d["expectedVersion"] != n["version"] {
                             return err("STALE_VERSION", "该节点已更新，请刷新");
                         }
-                        // The user can expand a previously indexed folder before
-                        // the background walk or a batched notification gets here.
-                        if cmd == "node_collapse" && d["collapsed"] == false
-                            && n["state"] == "ok" && n["indexMode"] != "entryOnly"
-                            && (n["kind"] == "directory" || n["container"].is_string())
-                        {
-                            Scan::start(p, uid)?.batch(p, true, |_| Ok(()))?;
+                        if cmd == "node_collapse" {
+                            p.collapse(&n, d["collapsed"].as_bool().ok_or_else(invalid)?)?;
+                        } else {
+                            p.legacy_title(&n, d)?;
                         }
-                        let mut v = json!({});
-                        let t = p.db.unchecked_transaction()?;
-                        match cmd {
-                            "node_title" => {
-                                let title = match field(d, "titleMode")? {
-                                    "auto" => None,
-                                    "custom" => Some(field(d, "title")?),
-                                    _ => return Err(invalid()),
-                                };
-                                t.execute(
-                                    "UPDATE nodes SET custom_title=? WHERE id=?",
-                                    rusqlite::params![title, uid],
-                                )?;
-                            }
-                            "node_collapse" => {
-                                t.execute(
-                                    "UPDATE nodes SET collapsed=? WHERE id=?",
-                                    rusqlite::params![
-                                        d["collapsed"].as_bool().ok_or_else(invalid)?,
-                                        uid
-                                    ],
-                                )?;
-                            }
-                            _ => unreachable!(),
+                        let revision = p.rev()?;
+                        if revision != rev {
+                            tree(app, p, if cmd == "node_collapse" { "external" } else { "user" });
                         }
-                        bump(&t, uid)?;
-                        t.commit()?;
-                        v["node"] = p.get(uid)?;
-                        v["revision"] = json!(p.rev()?);
-                        tree(app, p, "user");
-                        Ok(v)
+                        Ok(json!({"node":p.get(uid)?, "revision":revision}))
                     }
                     "content_read" => Ok(read(&checked_path(app, p, uid, rev)?)?.0),
                     "image_preview" => {
@@ -722,6 +742,51 @@ impl Service {
             }
         }
     }
+    fn job_request(&self, cmd: &str, d: &V) -> R<V> {
+        let jid = field(d, "jobId")?;
+        let sid = field(d, "sessionId")?;
+        let missing = || Fault("NOT_FOUND", "任务不存在或已结束".into());
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(job) = jobs.active.get_mut(jid) {
+                if job["sessionId"] != sid {
+                    return Err(missing());
+                }
+                if cmd == "job_cancel" && job["state"] != "cancelling" {
+                    if job["state"] == "committing" {
+                        return err("TOO_LATE", "任务已进入提交阶段");
+                    }
+                    job["state"] = json!("cancelling");
+                    job["seq"] = json!(job["seq"].as_u64().unwrap() + 1);
+                    self.job_changed.notify_all();
+                }
+                return Ok(job.clone());
+            }
+            if let Some(job) = jobs.terminal(jid)? {
+                return if job["sessionId"] == sid { Ok(job) } else { Err(missing()) };
+            }
+        }
+        // Never acquire the project lock while holding the jobs lock. After
+        // reopen the only durable evidence is an unresolved operation.
+        if cmd != "job_get" {
+            return Err(missing());
+        }
+        let st = self.inner.lock().unwrap();
+        let p = get_session(&st, d)?;
+        use rusqlite::OptionalExtension;
+        let op: Option<String> = p.db.query_row(
+            "SELECT json_extract(steps_json,'$.op') FROM operations
+             WHERE id=? AND phase='needsRepair' AND json_type(steps_json,'$.op')='text'",
+            [jid], |row| row.get(0),
+        ).optional()?;
+        let op = op.filter(|v| matches!(v.as_str(),
+            "create" | "import" | "rename" | "move" | "trash" | "attach" | "relink" | "indexMode"
+        )).ok_or_else(missing)?;
+        Ok(json!({"sessionId":sid,"jobId":jid,"op":op,"state":"needsRepair",
+            "seq":0,"processed":0,"total":null,"bytesCopied":"0",
+            "error":Fault("REPAIR_REQUIRED","上次操作中断，请查看目录核对中的告警".into()).json()}))
+    }
+
     fn handle(&self, app: AppHandle, cmd: &str, request: V) -> Result<V, V> {
         let rid = &request["requestId"];
         let d = &request["data"];
@@ -733,31 +798,26 @@ impl Service {
                 "不支持的接口版本".into(),
             )));
         }
-        let key = field(&request, "requestId").map_err(fail)?;
+        let request_id = field(&request, "requestId").map_err(fail)?;
         if matches!(cmd, "job_get" | "job_cancel") {
-            let mut jobs = self.jobs.lock().unwrap();
-            let job = jobs
-                .get_mut(field(d, "jobId").map_err(fail)?)
-                .filter(|j| j["sessionId"] == d["sessionId"])
-                .ok_or_else(|| fail(Fault("NOT_FOUND", "任务不存在".into())))?;
-            if cmd == "job_cancel" && active(job) {
-                if job["state"] == "committing" {
-                    return Err(fail(Fault("TOO_LATE", "任务已进入提交阶段".into())));
-                }
-                job["state"] = json!("cancelling");
-                job["seq"] = json!(job["seq"].as_u64().unwrap() + 1);
-            }
-            return Ok(pass(job.clone()));
+            return self.job_request(cmd, d).map(pass).map_err(fail);
         }
         // A retried pick waits for the first result, including cancellation.
         let _picker = matches!(cmd, "project_pick_open" | "sources_pick")
             .then(|| self.root_picker.lock().unwrap());
         let mut state = self.inner.lock().unwrap();
-        if let Some((name, input, result)) = state.receipts.get(key) {
-            if name == cmd && input == d {
-                return result.clone();
-            }
-            return Err(fail(Fault("REQUEST_REUSED", "请求标识已使用".into())));
+        let key = format!("request:{request_id}");
+        if let Some(result) = state.replay(&key, cmd, d).map_err(fail)? {
+            return result;
+        }
+        let window_write = matches!(cmd, "project_open" | "project_pick_open"
+            | "project_recent_open" | "project_close" | "appearance_set");
+        let session_write = matches!(cmd, "node_title" | "node_collapse" | "change_commit"
+            | "content_write" | "sync_scan" | "issue_ignore");
+        if window_write {
+            state.window_replies.prepare().map_err(fail)?;
+        } else if session_write {
+            state.session_replies.prepare().map_err(fail)?;
         }
         let result = if cmd == "sources_pick" {
             drop(state);
@@ -801,23 +861,10 @@ impl Service {
         } else {
             self.dispatch(&app, &mut state, cmd, d)
         }.map(pass).map_err(fail);
-        if matches!(
-            cmd,
-            "project_open"
-                | "project_pick_open"
-                | "project_recent_open"
-                | "project_close"
-                | "appearance_set"
-                | "node_title"
-                | "node_collapse"
-                | "change_commit"
-                | "content_write"
-                | "sync_scan"
-                | "issue_ignore"
-        ) {
-            state
-                .receipts
-                .insert(key.into(), (cmd.into(), d.clone(), result.clone()));
+        if window_write {
+            state.window_replies.insert(key, receipt::encode(cmd, d, &result));
+        } else if session_write {
+            state.session_replies.insert(key, receipt::encode(cmd, d, &result));
         }
         result
     }
@@ -837,6 +884,22 @@ macro_rules! endpoints{
 }
 #[cfg(test)]
 mod desktop_test;
+
+#[test]
+fn only_one_write_can_queue_behind_a_scan() {
+    let mut jobs = HashMap::from([(
+        "watch".to_owned(),
+        json!({"sessionId":"s","op":"scan","state":"running"}),
+    )]);
+    assert_eq!(preceding_scan(&jobs, "s", true).unwrap().as_deref(), Some("watch"));
+    assert!(matches!(preceding_scan(&jobs, "s", false), Err(Fault("INDEX_BUSY", _))));
+    jobs.insert("save".to_owned(), json!({"sessionId":"s","op":"rename","state":"queued"}));
+    assert!(matches!(preceding_scan(&jobs, "s", true), Err(Fault("INDEX_BUSY", _))));
+    jobs.get_mut("watch").unwrap()["state"] = json!("succeeded");
+    assert!(matches!(preceding_scan(&jobs, "s", true), Err(Fault("INDEX_BUSY", _))));
+    jobs.get_mut("save").unwrap()["state"] = json!("cancelled");
+    assert!(preceding_scan(&jobs, "s", true).unwrap().is_none());
+}
 
 #[cfg(test)]
 mod issue_command_tests {
@@ -884,7 +947,11 @@ fn configure_window(context: &mut tauri::Context<tauri::Wry>) {
 }
 
 fn show_main(app: &tauri::App) -> tauri::Result<()> {
-    tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?.build()?;
+    // Match WebView2's native double-click interval before committing a single click.
+    let interval = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        .initialization_script(format!("window.fileMindDoubleClickMs={interval};"))
+        .build()?;
     Ok(())
 }
 

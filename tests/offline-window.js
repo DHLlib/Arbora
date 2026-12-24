@@ -74,27 +74,38 @@
       return draw.call(this,text,x,y,...args)
     }
     query('.open-root').click()
-    await until(() => labels.has('parent') && port && query('.workspace[aria-busy=false]'), 'canvas ready')
+    await until(() => labels.has('parent.txt') && port && query('.workspace[aria-busy=false]'), 'canvas ready')
     const invoke = window.__TAURI_INTERNALS__.invoke
     const canvas = query('canvas')
     const pointer = (type,point,el=query('canvas')) => el.dispatchEvent(new PointerEvent(type,{...point,bubbles:true,pointerId:4}))
+    const singleClick = name => {
+      const point = labels.get(name)
+      if(!point) throw Error('missing node point for '+name)
+      pointer('pointerdown',point)
+      pointer('pointerup',point)
+    }
     const center = el => {
       const b = el.getBoundingClientRect()
       return {clientX:b.left+b.width/2,clientY:b.top+b.height/2}
     }
     const doubleClick = name => {
       const point = labels.get(name)
-      for (let i = 0; i < 2; i++) {
-        pointer('pointerdown',point)
-        pointer('pointerup',point)
-      }
+      singleClick(name)
+      singleClick(name)
       query('canvas').dispatchEvent(new MouseEvent('dblclick',{...point,button:0,bubbles:true}))
     }
+    const clickDelay = window.fileMindDoubleClickMs + 60
+    if(!Number.isFinite(clickDelay)) throw Error('missing system double click interval')
     doubleClick('canvas-test')
-    await until(() => visibleLabels.has('canvas-test') && !visibleLabels.has('parent'), 'double click collapses node body')
-    doubleClick('canvas-test')
-    await until(() => visibleLabels.has('canvas-test') && visibleLabels.has('parent'), 'double click expands node body')
-    result.doubleClickToggle=true
+    await sleep(clickDelay)
+    await until(() => visibleLabels.has('canvas-test') && visibleLabels.has('parent.txt') &&
+      !query('.text-card') && !query('.file-card') && !query('.modal'), 'double click directory stays silent')
+    if(await invoke('test_open_count')!==0)throw Error('directory double click opened a system program')
+    singleClick('canvas-test')
+    await until(() => visibleLabels.has('canvas-test') && !visibleLabels.has('parent.txt'), 'single click collapses root directory')
+    singleClick('canvas-test')
+    await until(() => visibleLabels.has('canvas-test') && visibleLabels.has('parent.txt'), 'single click expands root directory')
+    result.directoryBody=true
     await invoke('test_drop')
     await until(() => document.querySelectorAll('.pending-card').length===2, 'two staged sources')
     if (query('.modal') || !(await invoke('test_untouched'))) throw Error('drop changed project')
@@ -117,7 +128,7 @@
     })
     dialogs.observe(document.body,{subtree:true,childList:true})
     await link(file)
-    await until(() => !file.isConnected && labels.has('待整理'), 'copy without confirmation')
+    await until(() => !file.isConnected && labels.has('待整理.txt'), 'copy without confirmation')
     await sleep(100)
     await link(folder)
     await until(() => !folder.isConnected && labels.has('待整理目录'), 'folder copy without confirmation')
@@ -130,6 +141,24 @@
       canvas.dispatchEvent(new MouseEvent('contextmenu',{...labels.get(name),button:2,bubbles:true}))
       await until(() => query('.node-menu[aria-label="节点操作"]') && query('.node-menu b')?.textContent===name, 'node menu for '+name)
     }
+    if(query('.project-path span')?.textContent!=='canvas-test'||labels.has('旧根标题')||labels.has('旧文件标题'))
+      throw Error('legacy title used as a file or root name')
+    await openMenu('parent.txt')
+    query('.node-details').click()
+    await until(() => query('.detail-name')?.textContent==='parent.txt' &&
+      query('.legacy-title-value')?.textContent==='旧文件标题','legacy title available separately')
+    if(query('#node-title')||query('.legacy-title input')||query('.legacy-title-value').isContentEditable)
+      throw Error('legacy title is editable')
+    const confirm=window.confirm
+    let warned=false
+    try {
+      window.confirm=()=>{warned=true;return false}
+      query('.clear-legacy-title').click()
+    } finally {window.confirm=confirm}
+    if(!warned||!query('.legacy-title-value'))throw Error('legacy title cleared without confirmation')
+    query('.modal-close').click()
+    await until(() => !query('.modal'),'close legacy details')
+    result.realNames=true
     const startNode = async (parent,kind) => {
       await openMenu(parent)
       query('.node-menu [data-kind='+kind+']').click()
@@ -155,28 +184,48 @@
       pointer('pointerdown',point)
       pointer('pointerup',point)
     }
-    await startNode('parent','xlsx')
+    await startNode('parent.txt','xlsx')
     type('.draft-name','右键新建.xlsx')
     press('Enter',true)
     await sleep(50)
     if(!query('.draft-name') || query('.job-card')) throw Error('IME committed a file')
     blank()
     blank()
-    await until(() => !query('.modal') && !query('.draft-node') && labels.has('右键新建'), 'inline Excel under file')
+    await until(() => !query('.modal') && !query('.draft-node') && labels.has('右键新建.xlsx'), 'inline Excel under file')
+    singleClick('parent.txt')
+    await until(() => !visibleLabels.has('右键新建.xlsx') && visibleLabels.has('parent.txt'), 'single click collapses file branch')
+    singleClick('parent.txt')
+    await until(() => visibleLabels.has('右键新建.xlsx'), 'single click expands file branch')
+    doubleClick('parent.txt')
+    await until(() => query('.text-card[data-mode=file] textarea')?.disabled===false && visibleLabels.has('右键新建.xlsx'),
+      'double click text with children opens without collapsing branch')
+    if(await invoke('test_open_count')!==0)throw Error('text double click opened a system program')
+    await until(() => query('.text-card')?.getBoundingClientRect().height>=247.9, 'parent card expanded')
+    type('.text-card textarea','父节点正文')
+    query('.card-port').click()
+    await until(() => !visibleLabels.has('右键新建.xlsx') && query('.card-port:not(:disabled)'), 'collapse inside file card')
+    query('.card-port').click()
+    await until(() => visibleLabels.has('右键新建.xlsx') && query('.card-port:not(:disabled)'), 'expand inside file card')
+    if(query('.text-card textarea')?.value!=='父节点正文') throw Error('branch toggle lost pending text')
+    query('.note-save').click()
+    await until(() => query('.note-status')?.textContent.includes('已保存'), 'saved after branch changes')
+    press('Escape')
+    await until(() => !query('.text-card') && visibleLabels.has('parent.txt') && visibleLabels.has('右键新建.xlsx'),
+      'escape closes parent text without changing branch')
     await startNode('canvas-test','text')
     type('.note-title','连线移动')
     query('.confirm-create').click()
-    await until(() => !query('.text-card') && labels.has('连线移动') && ports.has('parent'), 'node for connection move')
+    await until(() => !query('.text-card') && labels.has('连线移动.txt') && ports.has('parent.txt'), 'node for connection move')
     await sleep(150)
-    pointer('pointerdown',ports.get('parent'))
-    pointer('pointermove',labels.get('连线移动'))
+    pointer('pointerdown',ports.get('parent.txt'))
+    pointer('pointermove',labels.get('连线移动.txt'))
     await until(() => query('.pending-line path.snap'), 'move target')
-    pointer('pointerup',labels.get('连线移动'))
+    pointer('pointerup',labels.get('连线移动.txt'))
     await until(() => query('.modal .modal-primary:not(.danger)') && query('.plan-paths').textContent.includes('连线移动'), 'verify connection move')
     query('.modal-primary').click()
-    await until(() => !query('.modal') && !query('.job-card') && labels.has('连线移动'), 'connection move committed')
+    await until(() => !query('.modal') && !query('.job-card') && labels.has('连线移动.txt'), 'connection move committed')
     await sleep(150)
-    await startNode('parent','xlsx')
+    await startNode('parent.txt','xlsx')
     type('.draft-name','右键新建')
     blank()
     await until(() => query('.draft-error') && query('.draft-name').value==='右键新建', 'duplicate stays editable')
@@ -193,21 +242,28 @@
     await until(() => document.activeElement===query('.text-card textarea'),'enter moves to body')
     type('.text-card textarea','第一行\n第二行')
     query('.confirm-create').click()
-    await until(() => !query('.text-card') && labels.has('直接输入'), 'creates text with body')
+    await until(() => !query('.text-card') && labels.has('直接输入.txt'), 'creates text with body')
+    singleClick('直接输入.txt')
+    await sleep(clickDelay)
+    if(query('.text-card') || query('.file-card') || query('.modal'))throw Error('single click opened a text editor')
+    if(await invoke('test_open_count')!==0)throw Error('text single click opened a system program')
+    result.textSingleClick=true
     const clickText = async name => {
       await sleep(310)
-      const oldY=labels.get('待整理').clientY-labels.get(name).clientY
-      pointer('pointerdown',labels.get(name))
-      pointer('pointerup',labels.get(name))
-      await until(() => query('.text-card[data-mode=file] textarea')?.disabled===false,'single click opens '+name)
+      const oldY=labels.get('待整理.txt').clientY-labels.get(name).clientY
+      doubleClick(name)
+      await until(() => query('.text-card[data-mode=file] textarea')?.disabled===false,'double click opens '+name)
       if(query('.modal'))throw Error('text opened a modal')
+      if(await invoke('test_open_count')!==0)throw Error('text double click opened a system program')
+      const systemOpen=query('.text-card button[title="用系统程序打开"]')
+      if(!systemOpen || systemOpen.disabled || !systemOpen.querySelector('svg'))throw Error('text system open action unavailable')
       await until(()=>query('.text-card').getBoundingClientRect().height>=247.9,'node expanded')
       const box=query('.text-card').getBoundingClientRect()
-      const newY=labels.get('待整理').clientY-(box.top+box.height/2)
+      const newY=labels.get('待整理.txt').clientY-(box.top+box.height/2)
       if(visibleLabels.has(name)||Math.abs(newY)<Math.abs(oldY)+85)throw Error('text overlay did not reflow siblings')
       result.expandedText=true
     }
-    await clickText('直接输入')
+    await clickText('直接输入.txt')
     if(query('.text-card textarea').value!=='第一行\n第二行')throw Error('initial content lost')
     type('.note-title','已重命名')
     type('.text-card textarea','保存后正文')
@@ -219,13 +275,13 @@
     // asynchronous save-and-collapse path rather than suppressing the click.
     await sleep(40)
     blank()
-    await until(() => !query('.text-card') && labels.has('已重命名'),'click away saves')
-    await clickText('已重命名')
+    await until(() => !query('.text-card') && labels.has('已重命名.txt'),'click away saves')
+    await clickText('已重命名.txt')
     if(query('.text-card textarea').value!=='新建正文')throw Error('blur lost edits')
     for(let i=0;i<2;i++){
       blank()
-      await until(() => !query('.text-card') && labels.has('已重命名'),'close before reopening')
-      await clickText('已重命名')
+      await until(() => !query('.text-card') && labels.has('已重命名.txt'),'close before reopening')
+      await clickText('已重命名.txt')
       if(query('.text-card textarea').value!=='新建正文')throw Error('reopen lost edits')
     }
     type('.text-card textarea','暂存副本')
@@ -241,7 +297,22 @@
     type('.draft-name','资料地址')
     type('.draft-node [type=url]','https://example.com/')
     blank()
-    await until(() => !query('.draft-node') && labels.has('资料地址'), 'inline link')
+    await until(() => !query('.draft-node'), 'inline link committed')
+    // The watcher can draw the new node while its draft still occupies a
+    // layout slot. Click only after the canvas has rendered the final layout.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    await until(() => visibleLabels.has('资料地址.url'), 'inline link visible after draft closes')
+    doubleClick('资料地址.url')
+    await until(() => query('.file-card[data-kind=url]'), 'double click opens url card')
+    if(await invoke('test_open_count')!==0)throw Error('url double click opened a system program')
+    const urlOpen=query('.file-card[data-kind=url] button[title="用系统程序打开"]')
+    if(!urlOpen || urlOpen.disabled || !urlOpen.querySelector('svg'))throw Error('url system open action unavailable')
+    urlOpen.click()
+    await untilAsync(async () => await invoke('test_open_count')===1, 'url system open action')
+    urlOpen.focus()
+    press('Escape')
+    await until(() => !query('.file-card') && visibleLabels.has('资料地址.url'), 'escape closes url card')
+    result.urlCard=true
     await sleep(150)
     const rect=canvas.getBoundingClientRect()
     canvas.dispatchEvent(new MouseEvent('contextmenu',{clientX:rect.right-80,clientY:rect.bottom-80,button:2,bubbles:true}))
@@ -262,13 +333,13 @@
     const compactDraft=Array.from(document.querySelectorAll('.pending-card[data-kind=text]')).find(el => el.innerText.includes('空白新建'))
     if(!compactDraft) throw Error('lost compact unlinked text')
     await link(compactDraft)
-    await until(() => labels.has('空白新建'), 'link writes draft without confirmation')
+    await until(() => labels.has('空白新建.txt') && !compactDraft.isConnected, 'link writes draft without confirmation')
     await sleep(40)
     draftWatch.disconnect()
     if(editorAppeared || query('.text-card')) throw Error('linked compact draft reopened the editor')
     if(query('.modal') || !await invoke('test_draft_exists'))throw Error('link should create the file directly')
     result.unlinkedText=true
-    await openMenu('资料地址')
+    await openMenu('资料地址.url')
     query('.menu-trash').click()
     await until(() => query('.modal-primary.danger'), 'review deletion')
     if (!query('.plan-paths').textContent.includes('资料地址.url')) throw Error('unexpected recycle target')
@@ -292,7 +363,7 @@
     // watcher and UI state, without clicking manual refresh or search results.
     const externalState = () => invoke('test_external_state')
     const nodeRow = (s,name) => s.nodes?.find(n => n.name === name)
-    const sameSearchTitles = expected => {
+    const sameSearchNames = expected => {
       const actual = Array.from(document.querySelectorAll('.search-results button b')).map(b => b.textContent)
       return actual.length === expected.length && expected.every(t => actual.includes(t))
     }
@@ -319,19 +390,26 @@
     await until(() => visibleLabels.has('watch-case') && visiblePorts.has('已索引目录'), 'indexed directory port')
     pointer('pointerdown',visiblePorts.get('已索引目录'))
     pointer('pointerup',visiblePorts.get('已索引目录'))
-    await until(() => ['外部在线删','外部离线删','外部保留'].every(t => visibleLabels.has(t)), 'baseline external files on canvas')
+    await until(() => ['外部在线删.txt','外部离线删.txt','外部保留.txt'].every(t => visibleLabels.has(t)), 'baseline external files on canvas')
+    singleClick('已索引目录')
+    await until(() => ['外部在线删.txt','外部离线删.txt','外部保留.txt'].every(t => !visibleLabels.has(t)),
+      'single click collapses ordinary directory')
+    singleClick('已索引目录')
+    await until(() => ['外部在线删.txt','外部离线删.txt','外部保留.txt'].every(t => visibleLabels.has(t)),
+      'single click expands ordinary directory')
+    result.ordinaryDirectoryBody=true
 
     setSearch('外部')
     await until(() => query('.search-box input')?.value==='外部' && !query('.search-box .spin') &&
-      sameSearchTitles(['外部在线删','外部离线删','外部保留']), 'baseline external search')
+      sameSearchNames(['外部在线删.txt','外部离线删.txt','外部保留.txt']), 'baseline external search')
 
     await invoke('test_external_fs',{action:'remove-live'})
     await untilAsync(async () => {
       const s = await externalState(), row = nodeRow(s,'外部在线删.txt')
       return s.open && s.activeJobs===0 && row?.state==='missing' && row?.missingIssues>0 &&
-        visibleLabels.has('外部保留') && visibleLabels.has('外部离线删') && !visibleLabels.has('外部在线删') &&
+        visibleLabels.has('外部保留.txt') && visibleLabels.has('外部离线删.txt') && !visibleLabels.has('外部在线删.txt') &&
         query('.search-box input')?.value==='外部' && !query('.search-box .spin') &&
-        sameSearchTitles(['外部离线删','外部保留'])
+        sameSearchNames(['外部离线删.txt','外部保留.txt'])
     }, 'external delete auto updates canvas and kept search')
     result.externalDelete=true
 
@@ -339,9 +417,9 @@
     await untilAsync(async () => {
       const s = await externalState(), row = nodeRow(s,'外部新建.txt')
       return s.open && s.activeJobs===0 && row?.state==='ok' &&
-        visibleLabels.has('外部新建') && visibleLabels.has('外部保留') &&
-        !visibleLabels.has('外部在线删') && query('.search-box input')?.value==='外部' &&
-        !query('.search-box .spin') && sameSearchTitles(['外部离线删','外部保留','外部新建'])
+        visibleLabels.has('外部新建.txt') && visibleLabels.has('外部保留.txt') &&
+        !visibleLabels.has('外部在线删.txt') && query('.search-box input')?.value==='外部' &&
+        !query('.search-box .spin') && sameSearchNames(['外部离线删.txt','外部保留.txt','外部新建.txt'])
     }, 'external create auto updates canvas and kept search')
     result.externalCreate=true
 
@@ -360,14 +438,14 @@
         nodeRow(s,'外部在线删.txt')?.state==='missing' && nodeRow(s,'外部新建.txt')?.state==='ok'
     }, 'reopen reconciles closed-session deletion')
     await until(() => visibleLabels.has('watch-case') && visiblePorts.has('已索引目录'), 'reopened directory port')
-    doubleClick('已索引目录')
-    await until(() => visibleLabels.has('外部保留') && visibleLabels.has('外部新建'), 'reopened surviving children')
+    singleClick('已索引目录')
+    await until(() => visibleLabels.has('外部保留.txt') && visibleLabels.has('外部新建.txt'), 'reopened surviving children')
     if (query('.search-box input').value!=='外部') setSearch('外部')
     await untilAsync(async () => {
       const s = await externalState()
       return s.activeJobs===0 && query('.search-box input')?.value==='外部' && !query('.search-box .spin') &&
-        sameSearchTitles(['外部保留','外部新建']) && visibleLabels.has('外部保留') && visibleLabels.has('外部新建') &&
-        !visibleLabels.has('外部离线删') && !visibleLabels.has('外部在线删')
+        sameSearchNames(['外部保留.txt','外部新建.txt']) && visibleLabels.has('外部保留.txt') && visibleLabels.has('外部新建.txt') &&
+        !visibleLabels.has('外部离线删.txt') && !visibleLabels.has('外部在线删.txt')
     }, 'reopened canvas and search hide deleted files')
     result.closedDeleteReopen=true
 
@@ -383,6 +461,45 @@
     query('.modal-close').click()
     await until(() => !query('.modal'), 'close retained alerts modal')
     result.missingHistoryAlerts=true
+    // Exercise the actual IPC dispatcher. A late retry must reproduce the
+    // original response even when a later save changed the file on disk.
+    const {sessionId,rootId}=await externalState()
+    const callNative=async (cmd,data,requestId=crypto.randomUUID())=>
+      (await invoke(cmd,{request:{apiVersion:1,requestId,data:{sessionId,...data}}})).data
+    const plan=await callNative('change_preview',{change:{
+      op:'create',parentId:rootId,conflict:'fail',draft:{kind:'text',title:'重试验证',text:'初始内容'}
+    }})
+    const commit={planId:plan.planId}
+    const accepted=await callNative('change_commit',commit)
+    let completed
+    await untilAsync(async()=>{
+      completed=await callNative('job_get',accepted)
+      if(completed.error)throw Error(completed.error.message)
+      return completed.state==='succeeded'
+    },'first plan completed')
+    const repeated=await callNative('change_commit',commit)
+    if(repeated.jobId!==accepted.jobId || (await callNative('job_get',repeated)).state!=='succeeded')
+      throw Error('repeated plan lost its completed job')
+    const nodeId=completed.resultNodeId
+    const {node}=await callNative('node_get',{nodeId})
+    const doc=await callNative('content_read',{nodeId})
+    const write={nodeId,expectedVersion:node.version,contentVersion:doc.contentVersion,content:{kind:'text',text:'首次保存'}}
+    const requestId=crypto.randomUUID()
+    const firstWrite=await callNative('content_write',write,requestId)
+    await callNative('content_write',{nodeId,expectedVersion:firstWrite.node.version,
+      contentVersion:firstWrite.contentVersion,content:{kind:'text',text:'第二次保存'}})
+    const replay=await callNative('content_write',write,requestId)
+    if(replay.content.text!=='首次保存' || replay.contentVersion!==firstWrite.contentVersion ||
+       replay.revision!==firstWrite.revision || replay.node.version!==firstWrite.node.version)
+      throw Error('stale retry did not return original receipt')
+    try {
+      await callNative('content_write',{...write,content:{kind:'text',text:'不能写入'}},requestId)
+      throw Error('request ID reuse accepted different content')
+    } catch(error) {
+      if(error?.error?.code!=='REQUEST_REUSED')throw error
+    }
+    if((await callNative('content_read',{nodeId})).content.text!=='第二次保存')throw Error('retried stale write changed file')
+    result.retrySafety=true
     query('.home-link').click()
     await until(() => query('.open-root'), 'final close watch-case')
   } catch (e) {result.error = String(e?.stack || e)}

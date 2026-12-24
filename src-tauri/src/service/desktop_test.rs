@@ -1,6 +1,7 @@
-//! Standalone WebView2 acceptance test. Only the native picker is substituted.
+//! Standalone WebView2 acceptance test. Substitute native pickers and external launches.
 use super::*;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tauri::webview::PageLoadEvent;
 pub struct Fixture(Mutex<VecDeque<PathBuf>>);
 impl Fixture {
@@ -25,6 +26,15 @@ fn offline_window() {
     let target = temp.path().join("canvas-test");
     fs::create_dir(&target).unwrap();
     fs::write(target.join("parent.txt"), "parent").unwrap();
+    // An old map with aliases and saved UI flags contrary to today's defaults.
+    let initial_revision = {
+        let p = Project::open(&target, true).unwrap();
+        p.db.execute_batch(
+            "UPDATE nodes SET custom_title=CASE WHEN parent_id IS NULL THEN '旧根标题' ELSE '旧文件标题' END,
+                              collapsed=(parent_id IS NULL);",
+        ).unwrap();
+        p.rev().unwrap()
+    };
     paths.push_back(target.clone());
     let source = temp.path().join("待整理.txt");
     fs::write(&source, "staged").unwrap();
@@ -49,6 +59,7 @@ fn offline_window() {
         );
     }
     let commands = handler();
+    let open_count = AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
     let app = tauri::Builder::default()
         .any_thread()
@@ -75,6 +86,21 @@ fn offline_window() {
             }
         })
         .invoke_handler(move |invoke| {
+            if invoke.message.command() == "test_open_count" {
+                invoke.resolver.resolve(open_count.load(Ordering::SeqCst));
+                return true;
+            }
+            if invoke.message.command() == "node_open" {
+                if let tauri::ipc::InvokeBody::Json(data) = invoke.message.payload() {
+                    let request = &data["request"];
+                    assert_eq!(request["data"]["action"], "open");
+                    open_count.fetch_add(1, Ordering::SeqCst);
+                    invoke.resolver.resolve(json!({
+                        "requestId": request["requestId"], "apiVersion": 1, "data": {"launched": true}
+                    }));
+                    return true;
+                }
+            }
             if invoke.message.command() == "test_drop" {
                 let app = invoke.message.webview().app_handle().clone();
                 let fixture = app.state::<Fixture>();
@@ -102,6 +128,7 @@ fn offline_window() {
                         .unwrap();
                 invoke.resolver.resolve(
                     count == 2
+                        && p.rev().unwrap() == initial_revision
                         && !p.root.join("待整理.txt").exists()
                         && !p.root.join("待整理目录").exists(),
                 );
@@ -187,6 +214,7 @@ fn offline_window() {
                         .jobs
                         .lock()
                         .unwrap()
+                        .active
                         .values()
                         .filter(|j| active(j) && j["sessionId"] == p.session)
                         .count();
@@ -213,6 +241,8 @@ fn offline_window() {
                         .unwrap();
                     json!({
                         "open": true,
+                        "sessionId": p.session,
+                        "rootId": p.rid,
                         "activeJobs": active_jobs,
                         "issueCount": issue_count(p).unwrap(),
                         "nodes": nodes,
@@ -253,12 +283,18 @@ fn offline_window() {
     assert_eq!(result["canvas"], "ok");
     assert_eq!(result["issueIgnored"].as_bool(), Some(true));
     for key in [
+        "directoryBody",
+        "ordinaryDirectoryBody",
+        "textSingleClick",
+        "urlCard",
         "inlineText",
         "expandedText",
         "unlinkedText",
         "externalDelete",
         "externalCreate",
         "closedDeleteReopen",
+        "retrySafety",
+        "realNames",
         "missingHistoryAlerts",
     ] {
         assert_eq!(
@@ -268,6 +304,7 @@ fn offline_window() {
         );
     }
     assert!(!watch_root.join("已索引目录/外部在线删.txt").exists());
+    assert_eq!(fs::read_to_string(watch_root.join("重试验证.txt")).unwrap(), "第二次保存");
     assert!(!watch_root.join("已索引目录/外部离线删.txt").exists());
     assert_eq!(
         fs::read_to_string(watch_root.join("已索引目录/外部新建.txt")).unwrap(),
@@ -285,6 +322,7 @@ fn offline_window() {
         b"child"
     );
     assert!(target.join("parent.txt.files/右键新建.xlsx").is_file());
+    assert_eq!(fs::read_to_string(target.join("parent.txt")).unwrap(), "父节点正文");
     assert_eq!(
         fs::read(target.join("parent.txt.files/连线移动.txt")).unwrap(),
         b""
@@ -315,6 +353,13 @@ fn offline_window() {
             )
             .unwrap();
         assert_eq!(state, "missing");
+        let preserved: i64 = db.query_row(
+            "SELECT count(*) FROM nodes WHERE
+                (name='.' AND custom_title='旧根标题' AND collapsed=1)
+                OR (name='parent.txt' AND custom_title='旧文件标题' AND collapsed=0)",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(preserved, 2);
         let ignored: i64 = db
             .query_row("SELECT count(*) FROM issues WHERE ignored=1", [], |r| {
                 r.get(0)

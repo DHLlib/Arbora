@@ -9,6 +9,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod operations;
+#[cfg(test)]
+mod operations_tests;
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
+mod safety_tests;
+mod staging;
+
 #[derive(Clone)]
 pub struct Plan {
     pub input: V,
@@ -17,6 +27,7 @@ pub struct Plan {
     pub new_dir: Option<PathBuf>,
     pub paired: Option<(PathBuf, PathBuf)>,
     pub stamp: String,
+    trash_snapshot: Option<String>,
     pub unindexed: Vec<String>,
     pub output: V,
     pub expires: DateTime<Utc>,
@@ -135,6 +146,29 @@ impl Project {
                     if d["kind"] != "directory" || d["parentId"] != old["parentId"] {
                         return err("INVALID_ARGUMENT", "只能选择同级的普通目录");
                     }
+                    if d["titleMode"] == "custom" {
+                        return err(
+                            "REPAIR_REQUIRED",
+                            "该目录保留了旧标题。请先复制需要的内容，再到节点详情里清除旧标题后关联",
+                        );
+                    }
+                    if d["indexMode"] != "full" || d["scan"] != "complete" {
+                        return err(
+                            "REPAIR_REQUIRED",
+                            "目录需要完成完整索引才能关联。若希望保留按需或仅登记模式，请保持目录独立",
+                        );
+                    }
+                    let has_issues: bool = self.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM issues WHERE node_id=?)",
+                        [directory],
+                        |row| row.get(0),
+                    )?;
+                    if d["state"] != "ok" || has_issues {
+                        return err(
+                            "REPAIR_REQUIRED",
+                            "该目录仍有异常，可能已忽略提醒。请先重新核对并解决问题，再建立关联",
+                        );
+                    }
                     let dir = self.path(directory)?;
                     tag.push_str(&format!("{}-{}", old["version"], d["version"]));
                     tag.push_str(&key(&p)?);
@@ -166,13 +200,9 @@ impl Project {
                     if old["kind"] != "directory" && Path::new(n).extension() != p.extension() {
                         return err("INVALID_ARGUMENT", "请保留原扩展名");
                     }
-                    match c["title"]["titleMode"].as_str() {
-                        Some("auto") => {}
-                        Some("custom") => {
-                            field(&c["title"], "title")?;
-                        }
-                        _ => return Err(invalid()),
-                    }
+                    // v1 clients may echo a legacy title. Renaming cannot
+                    // replace it, including when the client sends "auto".
+                    validate_legacy_title(&old, &c["title"])?;
                     n.to_string()
                 } else if op == "move" {
                     name(&p)?
@@ -255,14 +285,68 @@ impl Project {
                 }
             }
         }
+        let indexed_target = |owner: &str, path: &Path| -> R<Option<(String, String, String)>> {
+            let target_key = name(path)?.to_uppercase();
+            self.db
+                .query_row(
+                    "SELECT id,name_key,kind FROM nodes WHERE parent_id=?1 AND (name_key=?2 OR container_key=?2)",
+                    params![owner, target_key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(Into::into)
+        };
+        if matches!(op, "create" | "import" | "rename" | "move" | "attach") {
+            let target_key = name(&to)?.to_uppercase();
+            if let Some((existing, slot, kind)) = indexed_target(&parent, &to)? {
+                let same_node = matches!(op, "rename" | "move")
+                    && Some(existing.as_str()) == c["nodeId"].as_str()
+                    && slot == target_key;
+                let attached_directory = op == "attach"
+                    && Some(existing.as_str()) == c["directoryId"].as_str()
+                    && slot == target_key;
+                let restored_import = op == "import"
+                    && kind != "directory"
+                    && slot == target_key
+                    && src.as_ref().is_some_and(|source| {
+                        source.is_file() && source.file_name() == to.file_name()
+                    });
+                if !same_node && !attached_directory && !restored_import {
+                    return err(
+                        "NAME_CONFLICT",
+                        "目标名称已被索引中的其他节点占用，请先核对同名节点",
+                    );
+                }
+            }
+        }
+        if let Some(dir) = &new_dir {
+            if indexed_target(field(&pnode, "parentId")?, dir)?.is_some() {
+                return err(
+                    "NAME_CONFLICT",
+                    "伴生目录名称已被索引中的其他节点占用，请先核对同名节点",
+                );
+            }
+        }
+        if op == "move" {
+            if let Some((_, companion)) = &paired {
+                if indexed_target(&parent, companion)?.is_some() {
+                    return err(
+                        "NAME_CONFLICT",
+                        "伴生目录目标名称已被索引中的其他节点占用，请先核对同名节点",
+                    );
+                }
+            }
+        }
         tag.push_str(&key(&self.path(&parent)?)?);
+        let mut trash_snapshot = None;
         if op == "trash" {
             let mut starts = vec![src.as_ref().ok_or_else(invalid)?.clone()];
             if let Some((companion, _)) = &paired {
                 starts.push(companion.clone());
             }
-            let (snapshot, actual) = actual_tree(&self.root, starts)?;
+            let (snapshot, actual) = actual_tree(&base, starts)?;
             tag.push_str(&snapshot);
+            trash_snapshot = Some(snapshot);
             let ids = self
                 .db
                 .prepare("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT n.id FROM nodes n JOIN tree ON n.parent_id=tree.id) SELECT id FROM tree")?
@@ -301,6 +385,7 @@ impl Project {
             new_dir,
             paired,
             stamp: tag,
+            trash_snapshot,
             unindexed,
             output,
             expires,
@@ -348,9 +433,7 @@ impl Project {
         } else {
             field(c, "parentId")?.into()
         };
-        let staging = tempfile::Builder::new()
-            .prefix(".filemind-stage-")
-            .tempdir_in(&self.root)?;
+        let mut staging = staging::Staging::new(&self.root)?;
         let temp = staging.path().join("item");
         let mut processed = 0;
         let mut copied = 0;
@@ -358,6 +441,7 @@ impl Project {
         let mode = c["indexMode"].as_str().unwrap_or("full");
         if op == "create" {
             create(&temp, &c["draft"])?;
+            staging.track(&temp)?;
         }
         if let Some(src) = &external {
             let mut queue = VecDeque::from([(src.clone(), temp.clone())]);
@@ -369,6 +453,7 @@ impl Project {
                         return err("FORBIDDEN", "不能嵌套导入 FileMind 项目");
                     }
                     fs::create_dir(&d)?;
+                    staging.track(&d)?;
                     for item in fs::read_dir(&s)? {
                         let item = item?;
                         let child = item.path();
@@ -382,18 +467,20 @@ impl Project {
                     }
                 } else {
                     let mut f = fs::File::open(&s)?;
-                    let mut out = fs::File::create_new(&d)?;
-                    let mut buf = vec![0u8; 262144];
-                    loop {
-                        let n = f.read(&mut buf)?;
-                        if n == 0 {
-                            break;
+                    staging.write_file(&d, |out| {
+                        let mut buf = vec![0u8; 262144];
+                        loop {
+                            let n = f.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            out.write_all(&buf[..n])?;
+                            copied += n as u64;
+                            progress(processed, copied, false)?;
                         }
-                        out.write_all(&buf[..n])?;
-                        copied += n as u64;
-                        progress(processed, copied, false)?;
-                    }
-                    out.sync_all()?;
+                        out.sync_all()?;
+                        Ok(())
+                    })?;
                 }
                 processed += 1;
                 manifest.push((s, before));
@@ -404,34 +491,84 @@ impl Project {
                 }
             }
         }
-        check()?;
-        progress(processed, copied, true)?;
-        let log = json!({"to":plan.output["to"],"from":if creating{V::Null}else{plan.output["from"].clone()},"companionFrom":plan.output["companionFrom"],"companionTo":plan.output["companionTo"]});
-        self.db.execute("INSERT INTO operations(id,phase,steps_json,updated_at) VALUES(?,'prepared',?,datetime('now'))",params![job,log.to_string()])?;
         let from = if creating {
             &temp
         } else {
             plan.source.as_ref().ok_or_else(invalid)?
         };
-        let mut made = false;
+        let source_handle = identity_handle(from)?;
+        let companion_handle = plan.paired.as_ref().map(|(p, _)| identity_handle(p)).transpose()?;
+        progress(processed, copied, true)?;
+        check()?;
+        let existing: Option<String> = if op == "import"
+            && plan.source.as_ref().is_some_and(|source| {
+                source.is_file() && source.file_name() == dest.file_name()
+            })
+        {
+            self.db.query_row(
+                "SELECT id FROM nodes WHERE parent_id=? AND name_key=? AND kind!='directory'",
+                params![parent, name(dest)?.to_uppercase()],
+                |row| row.get(0),
+            ).optional()?
+        } else {
+            None
+        };
+        if let Some(uid) = &existing {
+            nid = uid.clone();
+        }
+        let mut from_key = opened_key(&source_handle)?;
+        let mut companion_key = companion_handle.as_ref().map(opened_key).transpose()?;
+        let mut log = json!({
+            "op":op, "nodeId":nid, "parentId":parent, "to":plan.output["to"],
+            "from":if creating{V::Null}else{plan.output["from"].clone()},
+            "fromKey":from_key.clone(), "companionKey":companion_key.clone(),
+            "companionFrom":plan.output["companionFrom"], "companionTo":plan.output["companionTo"]
+        });
+        if creating {
+            // The draft may still be here if the process exits before publication.
+            log["staging"] = json!(name(staging.path())?);
+        }
+        self.db.execute("INSERT INTO operations(id,phase,steps_json,updated_at) VALUES(?,'prepared',?,datetime('now'))",params![job,log.to_string()])?;
+        let mut made = None;
         let mut moved = false;
         let mut second = false;
         let result = (|| -> R<()> {
             if let Some(path) = &plan.new_dir {
                 fs::create_dir(path)?;
-                made = true
+                made = Some(key(path)?);
             }
             if from != dest {
+                if key(from)? != from_key {
+                    return err("SOURCE_CHANGED", "移动前对象已变化，请重新核对");
+                }
                 move_new(from, dest)?;
                 moved = true;
+                staging.published();
+                // Windows can reuse a recently removed name's creation time.
+                // Read the post-move key from the very same open object.
+                from_key = opened_key(&source_handle)?;
+                log["fromKey"] = json!(from_key);
+                #[cfg(test)]
+                safety_tests::after_publish(dest);
+                if key(dest)? != from_key {
+                    return err("SOURCE_CHANGED", "移动后对象身份已变化，请核对原位置和目标");
+                }
             }
             if let Some((a, b)) = &plan.paired {
+                if companion_key.as_ref() != Some(&key(a)?) {
+                    return err("SOURCE_CHANGED", "移动前伴生目录身份已变化");
+                }
                 move_new(a, b)?;
                 second = true;
+                companion_key = companion_handle.as_ref().map(opened_key).transpose()?;
+                log["companionKey"] = json!(companion_key);
+                if companion_key.as_deref() != Some(key(b)?.as_str()) {
+                    return err("SOURCE_CHANGED", "移动后伴生目录身份已变化，请核对原位置和目标");
+                }
             }
             self.db.execute(
-                "UPDATE operations SET phase='diskApplied' WHERE id=?",
-                [job],
+                "UPDATE operations SET phase='diskApplied',steps_json=? WHERE id=?",
+                params![log.to_string(),job],
             )?;
             let t = self.db.unchecked_transaction()?;
             if op == "attach" {
@@ -464,22 +601,8 @@ impl Project {
                 )?;
                 }
                 if creating {
-                    // A missing file still owns its name in the index. A normal
-                    // import must not insert a duplicate or discard its branch.
-                    let existing: Option<String> = if op == "import" && dest.is_file()
-                        && external.as_ref().and_then(|s| s.file_name()) == dest.file_name()
-                    {
-                        t.query_row(
-                            "SELECT id FROM nodes WHERE parent_id=? AND name_key=? AND kind!='directory'",
-                            params![parent, name(dest)?.to_uppercase()],
-                            |row| row.get(0),
-                        ).optional()?
-                    } else {
-                        None
-                    };
                     if let Some(uid) = existing {
                         Scan::reconcile_import(self, &uid, dest)?;
-                        nid = uid;
                     } else {
                         add(&t, &nid, &parent, dest, mode)?;
                     }
@@ -541,54 +664,77 @@ impl Project {
                                 [field(&old, "parentId")?],
                             )?;
                         }
-                    } else {
-                        t.execute(
-                            "UPDATE nodes SET custom_title=? WHERE id=?",
-                            params![c["title"]["title"].as_str(), nid],
-                        )?;
                     }
-                    t.execute("UPDATE nodes SET name=?,name_key=?,parent_id=?,sort_key=?,container=coalesce(?,container),container_key=coalesce(?,container_key),version=version+1 WHERE id=?",
- params![n,n.to_uppercase(),parent,order,pair,pair.as_ref().map(|v|v.to_uppercase()),nid])?;
+                    t.execute("UPDATE nodes SET name=?,name_key=?,parent_id=?,sort_key=?,container=coalesce(?,container),container_key=coalesce(?,container_key),file_key=?,container_file_key=coalesce(?,container_file_key),version=version+1 WHERE id=?",
+ params![n,n.to_uppercase(),parent,order,pair,pair.as_ref().map(|v|v.to_uppercase()),from_key,companion_key,nid])?;
                 }
             }
-            t.execute("UPDATE nodes SET collapsed=0 WHERE id=?", [&parent])?;
             bump(&t, &parent)?;
-            t.execute("UPDATE operations SET phase='committed' WHERE id=?", [job])?;
+            self.finish_operation(job, "committed")?;
             t.commit()?;
+            if let ("attach", Some(directory)) = (op, c["directoryId"].as_str()) {
+                self.set_expanded(directory, false);
+            }
+            self.set_expanded(&parent, true);
             Ok(())
         })();
         if let Err(e) = result {
+            if creating && moved {
+                let _ = self.report_interruption(job, &log);
+                return Err(Fault(
+                    "REPAIR_REQUIRED",
+                    format!(
+                        "内容已写入项目内 {}，但索引更新失败。请核对磁盘与索引，避免重复创建或导入。原因是{}",
+                        display(&self.root, dest),
+                        e.1
+                    ),
+                ));
+            }
             let mut ok = true;
             if second {
                 if let Some((a, b)) = &plan.paired {
-                    ok = move_new(b, a).is_ok()
+                    let unchanged = companion_key
+                        .as_ref()
+                        .is_some_and(|expected| key(b).ok().as_ref() == Some(expected));
+                    ok = unchanged && move_new(b, a).is_ok()
                 }
             }
             if moved {
-                ok &= move_new(dest, from).is_ok();
+                let unchanged = key(dest).ok().as_ref() == Some(&from_key);
+                ok &= unchanged && move_new(dest, from).is_ok();
             }
-            if made {
-                if let Some(path) = &plan.new_dir {
-                    ok &= fs::remove_dir(path).is_ok();
-                }
+            if let (Some(expected), Some(path)) = (made, &plan.new_dir) {
+                ok &= key(path).ok() == Some(expected) && fs::remove_dir(path).is_ok();
             }
-            self.db.execute(
-                "UPDATE operations SET phase=? WHERE id=?",
-                params![if ok { "reverted" } else { "needsRepair" }, job],
-            )?;
             if !ok {
+                let _ = self.report_interruption(job, &log);
                 return err("REPAIR_REQUIRED", "磁盘变更未完全撤回，请核对目录");
             }
+            self.finish_revert(job)?;
             return Err(e);
         }
         if op == "indexMode" && field(c, "mode")? != "entryOnly" {
             let full = field(c, "mode")? == "full";
-            let mut scan = Scan::start(self, &nid)?;
-            while !scan.done() {
-                scan.batch(self, !full, |_| Ok(()))?;
-                if !full {
-                    break;
+            let scanned = (|| -> R<()> {
+                let mut scan = Scan::start(self, &nid)?;
+                while !scan.done() {
+                    scan.batch(self, !full, |_| Ok(()))?;
+                    if !full {
+                        break;
+                    }
                 }
+                Ok(())
+            })();
+            if let Err(error) = scanned {
+                // The mode transaction is already complete. The scan status
+                // records the remaining work independently.
+                return Err(Fault(
+                    "REPAIR_REQUIRED",
+                    format!(
+                        "索引模式已更新，后续扫描未完成。请重新核对该目录。原因是{}",
+                        error.1
+                    ),
+                ));
             }
         }
         Ok(nid)
@@ -637,7 +783,32 @@ impl Project {
         job: &str,
         progress: &mut dyn FnMut(u64, u64, bool) -> R<()>,
     ) -> R<String> {
+        self.trash_with(plan, job, progress, recycle)
+    }
+
+    fn trash_with(
+        &self,
+        plan: &Plan,
+        job: &str,
+        progress: &mut dyn FnMut(u64, u64, bool) -> R<()>,
+        send_to_bin: impl FnOnce(&Path) -> R<()>,
+    ) -> R<String> {
+        uuid::Uuid::parse_str(job).map_err(|_| invalid())?;
         let c = &plan.input;
+        let uid = field(c, "nodeId")?.to_string();
+        let old = self.get(&uid)?;
+        let parent = field(&old, "parentId")?.to_string();
+        let total = old["childCount"].as_u64().unwrap_or(0) + plan.unindexed.len() as u64 + 1;
+        let base = self.container(&parent)?.ok_or_else(invalid)?;
+        let original = plan.source.as_ref().ok_or_else(invalid)?;
+        let grouped = plan.paired.is_some();
+        let mut log = json!({
+            "op":"trash", "nodeId":uid, "from":plan.output["from"],
+            "companionFrom":plan.output["companionFrom"], "fromKey":key(original)?,
+            "companionKey":plan.paired.as_ref().map(|(a,_)|key(a)).transpose()?,
+            "baseKey":key(&base)?
+        });
+        progress(total, 0, true)?;
         let current = self.plan(c, None)?;
         if current.stamp != plan.stamp
             || current.unindexed != plan.unindexed
@@ -646,88 +817,83 @@ impl Project {
         {
             return err("STALE_PLAN", "待删除内容已改变，请重新核对完整清单");
         }
-        let uid = field(c, "nodeId")?.to_string();
-        let old = self.get(&uid)?;
-        let parent = field(&old, "parentId")?.to_string();
-        let total = old["childCount"].as_u64().unwrap_or(0) + plan.unindexed.len() as u64 + 1;
-        progress(total, 0, true)?;
         self.db.execute(
             "INSERT INTO operations(id,phase,steps_json,updated_at) VALUES(?,'prepared',?,datetime('now'))",
-            params![job, plan.output.to_string()],
+            params![job, log.to_string()],
         )?;
-        let base = self.container(&parent)?.ok_or_else(invalid)?;
-        let original = plan.source.as_ref().ok_or_else(invalid)?;
-        let grouped = plan.paired.is_some();
-        // Recycle single items by their actual name so Explorer can restore
-        // them directly. Only a document plus its companion needs grouping.
         let stage = if grouped {
             base.join(format!(".filemind-trash-{job}"))
         } else {
             original.clone()
         };
-        let mut sources = Vec::new();
-        if let Some((companion, _)) = &plan.paired {
-            fs::create_dir(&stage)?;
-            sources.push(original.clone());
-            sources.push(companion.clone());
-        }
-        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let rollback = |moved: &mut Vec<(PathBuf, PathBuf)>| {
-            let mut ok = true;
-            for (from, to) in moved.drain(..).rev() {
-                ok &= move_new(&from, &to).is_ok();
-            }
-            if grouped {
-                ok &= fs::remove_dir(&stage).is_ok();
-            } else {
-                ok &= stage.try_exists().unwrap_or(false);
-            }
-            ok
-        };
-        for source in sources {
-            let target = stage.join(name(&source)?);
-            if let Err(error) = move_new(&source, &target) {
-                let restored = rollback(&mut moved);
-                self.db.execute(
-                    "UPDATE operations SET phase=? WHERE id=?",
-                    params![if restored { "reverted" } else { "needsRepair" }, job],
-                )?;
-                if restored {
-                    return Err(error);
+        let recycled = (|| -> R<()> {
+            let expected = if let Some((companion, _)) = &plan.paired {
+                fs::create_dir(&stage)?;
+                log["stageKey"] = json!(key(&stage)?);
+                self.db.execute("UPDATE operations SET steps_json=? WHERE id=?", params![log.to_string(),job])?;
+                let expected = field(&log, "stageKey")?;
+                let sources = [(original, "fromKey"), (companion, "companionKey")];
+                for (source, attr) in sources {
+                    if key(&stage)? != expected || key(source)? != field(&log, attr)? {
+                        return err("SOURCE_CHANGED", "回收前对象已改变");
+                    }
+                    move_new(source, &stage.join(name(source)?))?;
                 }
-                return err("REPAIR_REQUIRED", "部分对象已移动且未能撤回，请核对目录");
+                for (source, attr) in sources {
+                    if key(&stage.join(name(source)?))? != field(&log, attr)? {
+                        return err("SOURCE_CHANGED", "暂存对象已改变");
+                    }
+                }
+                if fs::read_dir(&stage)?.count() != sources.len() {
+                    return err("SOURCE_CHANGED", "暂存目录中出现其他内容");
+                }
+                expected
+            } else {
+                field(&log, "fromKey")?
+            };
+            if key(&stage)? != expected {
+                return err("SOURCE_CHANGED", "回收前对象已改变");
             }
-            moved.push((target, source));
-        }
-        let recycled = key(&stage).and_then(|expected| {
-            recycle(&stage).or_else(|error| {
+            send_to_bin(&stage).or_else(|error| {
                 if error.0 != "TRASH_UNAVAILABLE"
                     || c["allowProjectBin"] != true
-                    || key(&stage).ok().as_ref() != Some(&expected)
+                    || key(&stage).ok().as_deref() != Some(expected)
                 {
                     return Err(error);
                 }
+                // A failed shell call may have taken time. Re-check the
+                // entire selection before moving it to the project bin.
+                let (parent, members) = if grouped {
+                    let entries = fs::read_dir(&stage)?
+                        .map(|e| e.map(|v| v.path()))
+                        .collect::<std::io::Result<Vec<_>>>()?;
+                    (&stage, entries)
+                } else {
+                    (&base, vec![stage.clone()])
+                };
+                let (snapshot, _) = actual_tree(parent, members)?;
+                if Some(snapshot) != plan.trash_snapshot {
+                    return err("SOURCE_CHANGED", "回收期间内容已变化，已停止转入项目回收站");
+                }
                 self.local_recycle(&stage, &base, job, grouped)
             })
-        });
+        })();
         if let Err(error) = recycled {
-            let restored = rollback(&mut moved);
-            self.db.execute(
-                "UPDATE operations SET phase=? WHERE id=?",
-                params![if restored { "reverted" } else { "needsRepair" }, job],
-            )?;
-            if restored {
+            if self.restore_trash(job, &log).is_ok() {
+                self.finish_revert(job)?;
                 return Err(error);
             }
-            return err("REPAIR_REQUIRED", "回收操作未完成，且部分对象未能撤回");
+            let _ = self.report_interruption(job, &log);
+            return if self.original_in_place(&log).is_ok() {
+                err("REPAIR_REQUIRED", "原件已在原位置，暂存目录仍需核对。请在告警中查看位置")
+            } else {
+                err("REPAIR_REQUIRED", "回收未能安全撤回，请在告警中查看原件和暂存位置")
+            };
         }
-        self.db.execute(
-            "UPDATE operations SET phase='diskApplied' WHERE id=?",
-            [job],
-        )?;
         let result = (|| -> R<()> {
+            self.db.execute("UPDATE operations SET phase='diskApplied' WHERE id=?", [job])?;
             let t = self.db.unchecked_transaction()?;
-            let mut pending = t
+            let pending = t
                 .prepare("WITH RECURSIVE tree(id,parent_id) AS (SELECT id,parent_id FROM nodes WHERE id=?1 UNION SELECT n.id,n.parent_id FROM nodes n JOIN tree ON n.parent_id=tree.id) SELECT id,parent_id FROM tree")?
                 .query_map([&uid], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -764,27 +930,17 @@ impl Project {
             if removed != pending.len() {
                 return err("CYCLE", "索引包含循环关系，已停止删除");
             }
-            pending.clear();
             bump(&t, &parent)?;
-            t.execute("UPDATE operations SET phase='committed' WHERE id=?", [job])?;
+            self.finish_operation(job, "committed")?;
             t.commit()?;
+            for (id, _) in pending {
+                self.set_expanded(&id, false);
+            }
             Ok(())
         })();
         if let Err(error) = result {
-            let _ = self.db.execute(
-                "UPDATE operations SET phase='needsRepair' WHERE id=?",
-                [job],
-            );
-            let _ = self.db.execute(
-                "INSERT INTO issues(id,node_id,part,reason,message,paths_json) VALUES(?,NULL,'project','interrupted',?, '[]')",
-                params![
-                    id(),
-                    "目标已进入回收站，但索引更新失败。请核对索引并恢复对应节点关系"
-                ],
-            );
-            let _ = self
-                .db
-                .execute("UPDATE project SET revision=revision+1", []);
+            log["recycled"] = json!(true);
+            let _ = self.report_interruption(job, &log);
             return Err(Fault(
                 "REPAIR_REQUIRED",
                 format!("目标已回收，但索引更新失败：{}", error.1),
