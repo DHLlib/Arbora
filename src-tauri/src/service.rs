@@ -72,6 +72,26 @@ fn active(v: &V) -> bool {
         Some("queued" | "running" | "committing" | "cancelling")
     )
 }
+
+fn pick_sources(app: &AppHandle, data: &V) -> R<Vec<PathBuf>> {
+    let dialog = rfd::FileDialog::new();
+    let dialog = match app.get_webview_window("main") {
+        Some(window) => dialog.set_parent(&window),
+        None => dialog,
+    };
+    let many = data["multiple"].as_bool().ok_or_else(invalid)?;
+    let selected = match (field(data, "kind")?, many) {
+        ("folder", false) => dialog.pick_folder().into_iter().collect(),
+        ("folder", true) => dialog.pick_folders().unwrap_or_default(),
+        ("file" | "any", false) => dialog.pick_file().into_iter().collect(),
+        ("file" | "any", true) => dialog.pick_files().unwrap_or_default(),
+        _ => return Err(invalid()),
+    };
+    if selected.len() > 100 {
+        return Err(invalid());
+    }
+    Ok(selected)
+}
 impl Inner {
     fn issue(&mut self, p: PathBuf) -> R<V> {
         normal(&p)?;
@@ -370,30 +390,6 @@ impl Service {
             }
             "appearance_get" | "appearance_set" => {
                 return appearance(app, d, cmd == "appearance_set")
-            }
-            "sources_pick" => {
-                #[cfg(test)]
-                if let Some(fixture) = app.try_state::<desktop_test::Fixture>() {
-                    return Ok(json!({"sources":[st.issue(fixture.next())?]}));
-                }
-                let dialog = rfd::FileDialog::new();
-                let many = d["multiple"].as_bool().ok_or_else(invalid)?;
-                let selected = match (field(d, "kind")?, many) {
-                    ("folder", false) => dialog.pick_folder().into_iter().collect(),
-                    ("folder", true) => dialog.pick_folders().unwrap_or_default(),
-                    ("file" | "any", false) => dialog.pick_file().into_iter().collect(),
-                    ("file" | "any", true) => dialog.pick_files().unwrap_or_default(),
-                    _ => return Err(invalid()),
-                };
-                if selected.len() > 100 {
-                    return Err(invalid());
-                }
-                let sources = selected
-                    .into_iter()
-                    .filter(|p| !office_owner_file(p))
-                    .map(|p| st.issue(p))
-                    .collect::<R<Vec<_>>>()?;
-                return Ok(json!({"sources":sources}));
             }
             "project_preview" => {
                 let sid = field(d, "sourceId")?;
@@ -754,7 +750,8 @@ impl Service {
             return Ok(pass(job.clone()));
         }
         // A retried pick waits for the first result, including cancellation.
-        let _picker = (cmd == "project_pick_open").then(|| self.root_picker.lock().unwrap());
+        let _picker = matches!(cmd, "project_pick_open" | "sources_pick")
+            .then(|| self.root_picker.lock().unwrap());
         let mut state = self.inner.lock().unwrap();
         if let Some((name, input, result)) = state.receipts.get(key) {
             if name == cmd && input == d {
@@ -762,7 +759,26 @@ impl Service {
             }
             return Err(fail(Fault("REQUEST_REUSED", "请求标识已使用".into())));
         }
-        let result = if cmd == "project_pick_open" && state.project.is_none() {
+        let result = if cmd == "sources_pick" {
+            drop(state);
+            #[cfg(test)]
+            let selected = if let Some(fixture) = app.try_state::<desktop_test::Fixture>() {
+                Ok(vec![fixture.next()])
+            } else {
+                pick_sources(&app, d)
+            };
+            #[cfg(not(test))]
+            let selected = pick_sources(&app, d);
+            state = self.inner.lock().unwrap();
+            selected.and_then(|selected| {
+                let sources = selected
+                    .into_iter()
+                    .filter(|p| !office_owner_file(p))
+                    .map(|p| state.issue(p))
+                    .collect::<R<Vec<_>>>()?;
+                Ok(json!({"sources":sources}))
+            })
+        } else if cmd == "project_pick_open" && state.project.is_none() {
             drop(state);
             #[cfg(test)]
             let selected = if let Some(fixture) = app.try_state::<desktop_test::Fixture>() {
