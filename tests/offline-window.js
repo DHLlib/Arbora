@@ -45,6 +45,19 @@
       await until(() => query('.workspace[aria-busy=false]') && !query('.job-card'), 'completion')
       if (query('.toast')) throw Error(query('.toast').textContent)
       runs.push({label, first, ms:performance.now()-start})
+      if(i===0){
+        const input=query('.search-box input')
+        input.value='资料'
+        input.dispatchEvent(new Event('input',{bubbles:true}))
+        await until(()=>query('.search-more') && document.querySelectorAll('.search-list button').length===100,'first search page')
+        query('.search-more').click()
+        await until(()=>document.querySelectorAll('.search-list button').length===200,'next search page')
+        const names=[...document.querySelectorAll('.search-list button b')].map(el=>el.textContent)
+        if(new Set(names).size!==200)throw Error('overlapping search pages')
+        query('.search-cancel').click()
+        await until(()=>!query('.search-results'),'cancel search')
+        result.searchPages=true
+      }
       query('.home-link').click()
       await until(() => query('.open-root'), 'close')
     }
@@ -98,9 +111,11 @@
     if(!Number.isFinite(clickDelay)) throw Error('missing system double click interval')
     doubleClick('canvas-test')
     await sleep(clickDelay)
-    await until(() => visibleLabels.has('canvas-test') && visibleLabels.has('parent.txt') &&
-      !query('.text-card') && !query('.file-card') && !query('.modal'), 'double click directory stays silent')
+    await until(() => query('.directory-card[data-root=true]') && visibleLabels.has('parent.txt') &&
+      !query('.text-card') && !query('.file-card') && !query('.modal'), 'double click opens root inline')
     if(await invoke('test_open_count')!==0)throw Error('directory double click opened a system program')
+    query('.directory-close').click()
+    await until(()=>!query('.directory-card') && visibleLabels.has('canvas-test'),'close root inline')
     singleClick('canvas-test')
     await until(() => visibleLabels.has('canvas-test') && !visibleLabels.has('parent.txt'), 'single click collapses root directory')
     singleClick('canvas-test')
@@ -138,7 +153,7 @@
     if(query('aside') || canvas.clientWidth < innerWidth - 2) throw Error('canvas is not full width')
     const openMenu = async name => {
       await sleep(80)
-      canvas.dispatchEvent(new MouseEvent('contextmenu',{...labels.get(name),button:2,bubbles:true}))
+      query('canvas').dispatchEvent(new MouseEvent('contextmenu',{...labels.get(name),button:2,bubbles:true}))
       await until(() => query('.node-menu[aria-label="节点操作"]') && query('.node-menu b')?.textContent===name, 'node menu for '+name)
     }
     if(query('.project-path span')?.textContent!=='canvas-test'||labels.has('旧根标题')||labels.has('旧文件标题'))
@@ -159,6 +174,21 @@
     query('.modal-close').click()
     await until(() => !query('.modal'),'close legacy details')
     result.realNames=true
+    doubleClick('canvas-test')
+    await until(()=>query('.description-input')?.readOnly===false,'editable directory description')
+    const description=query('.description-input')
+    description.value='项目用途'
+    description.dispatchEvent(new Event('input',{bubbles:true}))
+    await until(()=>query('.description-save:not(:disabled)'),'description changed')
+    let upgraded=false
+    try {
+      window.confirm=message=>{upgraded=message.includes('升级');return upgraded}
+      query('.description-save').click()
+      await until(()=>query('.description-save')?.textContent.trim()==='已保存','description saved')
+    } finally {window.confirm=confirm}
+    if(!upgraded) throw Error('missing upgrade consent')
+    query('.directory-close').click()
+    await until(()=>!query('.directory-card') && visibleLabels.has('parent.txt'),'close saved root')
     const startNode = async (parent,kind) => {
       await openMenu(parent)
       query('.node-menu [data-kind='+kind+']').click()
@@ -378,6 +408,36 @@
     query('.recent-project').click()
     await until(() => query('.pending-card[data-kind=text] small')?.textContent==='暂存副本','draft survives reopen')
     if(document.querySelectorAll('.pending-card').length!==1)throw Error('created draft retained')
+    await until(()=>visibleLabels.has('canvas-test') && query('.workspace[aria-busy=false]'),'restore root')
+    doubleClick('canvas-test')
+    await until(()=>query('.description-input')?.value==='项目用途','read back description')
+    query('.directory-close').click()
+    await until(()=>!query('.directory-card') && visibleLabels.has('canvas-test'),'close reopened root')
+    result.directoryDescription=true
+    query('button[title="选择文件导入"]').click()
+    await until(()=>query('.import-copy:not(:disabled)'),'confirm selected import')
+    query('.import-copy').click()
+    await until(()=>query('.import-keep-both:not(:disabled)'),'same-name import options')
+    query('.import-keep-both').click()
+    await until(()=>!query('.modal') && labels.has('待整理 (2).txt'),'keep both from original selection')
+    result.importConflict=true
+    await until(()=>visibleLabels.has('canvas-test') && !query('.job-card'),'import view refreshed')
+    await sleep(260)
+    await startNode('canvas-test','text')
+    const format=query('.note-format')
+    format.value='md'
+    format.dispatchEvent(new Event('change',{bubbles:true}))
+    await sleep(40)
+    type('.note-title','说明.md')
+    type('.text-card textarea','# 文件说明')
+    query('.confirm-create').click()
+    await until(()=>!query('.text-card') && labels.has('说明.md'),'create markdown')
+    doubleClick('说明.md')
+    await until(()=>query('.text-card textarea')?.value==='# 文件说明','edit markdown inline')
+    query('.text-card textarea').focus()
+    press('Escape')
+    await until(()=>!query('.text-card'),'close markdown')
+    result.markdown=true
     query('.home-link').click()
     await until(() => query('.open-root'), 'close restored project')
     query('.open-root').click()

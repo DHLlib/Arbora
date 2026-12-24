@@ -30,6 +30,20 @@ export interface SearchResult extends NodeView {
   /** 项目根目录下的相对磁盘路径，仅用于显示。 */
   relativePath: string
 }
+export interface Coverage {
+  unscanned: number
+  scanning: number
+  incomplete: number
+  excluded: number
+  conflicts: number
+  issues: number
+}
+export interface DirectoryInfo extends Snapshot {
+  version: Revision
+  description: string
+  previousDescription: string | null
+  needsUpgrade: boolean
+}
 export interface Session { sessionId: Id }
 export interface Target extends Session { nodeId: Id }
 export interface Versioned extends Target { expectedVersion: Revision }
@@ -69,7 +83,7 @@ export interface PageQuery { cursor: string | null; limit: number }
 export interface Page<T> extends Snapshot { items: T[]; nextCursor: string | null }
 export type Draft =
   | { kind: 'directory' | 'docx' | 'xlsx' | 'pptx'; title: string }
-  | { kind: 'text'; title: string; text?: string }
+  | { kind: 'text'; title: string; text?: string; format?: 'txt' | 'md' | 'csv' | 'json' }
   | { kind: 'url'; title: string; url: string }
 export type Title =
   | { titleMode: 'auto' }
@@ -165,7 +179,9 @@ export interface Commands {
   project_state: Call<Session, Project>
   project_close: Call<Session, { closed: true }>
   nodes_children: Call<Target & PageQuery, Page<NodeView>>
-  nodes_search: Call<Session & PageQuery & { query: string }, Page<SearchResult> & { partial: boolean }>
+  nodes_search: Call<Session & PageQuery & { query: string }, Page<SearchResult> & { partial: boolean; coverage?: Coverage }>
+  directory_info: Call<Target, DirectoryInfo>
+  directory_describe: Call<Versioned & { description: string; confirmUpgrade?: boolean; confirmIdentity?: boolean }, Snapshot & { version: Revision }>
   node_get: Call<Target, NodeResult & { ancestors: Id[] }>
   /** 仅用于明确清除旧值，新增或更改旧标题返回 FORBIDDEN。 */
   node_title: Call<Versioned & Title, NodeResult>

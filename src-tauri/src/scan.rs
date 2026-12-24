@@ -86,7 +86,7 @@ impl Scan {
                 let name = part.to_str().ok_or_else(invalid)?;
                 safe(name)?;
                 let row: Option<(String, String, String)> = find
-                    .query_row(params![uid, name.to_uppercase()], |r| {
+                    .query_row(params![uid, name_key(name)], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                     })
                     .optional()?;
@@ -252,7 +252,7 @@ fn reconcile(db: &Connection, task: Task, listing: Listing, pending: &mut Vec<Ta
         // Match paths first. Build a reverse identity map only when a name vanished.
         let mut by_name = HashMap::with_capacity(entries.len());
         for (i, e) in entries.iter().enumerate() {
-            if by_name.insert(e.name.to_uppercase(), i).is_some() {
+            if by_name.insert(name_key(&e.name), i).is_some() {
                 return err("NAME_CONFLICT", "目录中存在仅大小写不同的名称");
             }
         }
@@ -278,12 +278,24 @@ fn reconcile(db: &Connection, task: Task, listing: Listing, pending: &mut Vec<Ta
                 (true, row.container, row.container_key),
             ] {
                 let Some(old) = old else { continue };
-                let index = by_name.get(&old.to_uppercase()).copied().or_else(|| {
-                    let identity = previous.as_ref()?;
-                    by_identity().get(identity).copied().flatten()
-                });
+                let mut index = by_name.get(&name_key(&old)).copied();
+                let mut ambiguous = false;
+                if let Some(identity) = previous.as_ref().filter(|_| index.is_none()) {
+                    if let Some(&Some(i)) = by_identity().get(identity) {
+                        // A surviving hard link can have its own indexed slot.
+                        // Two vanished aliases cannot claim a single new name.
+                        let (occupied, shared): (bool, bool) = db.prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM nodes WHERE parent_id=?1
+                             AND (name_key=?2 OR container_key=?2)),
+                             EXISTS(SELECT 1 FROM nodes WHERE parent_id=?1 AND file_key=?3 AND id<>?4)"
+                        )?.query_row(params![uid, name_key(&entries[i].name), identity, row.uid],
+                            |r| Ok((r.get(0)?, r.get(1)?)))?;
+                        ambiguous = !occupied && shared;
+                        index = (!occupied && !shared).then_some(i);
+                    }
+                }
                 let Some(i) = index.filter(|&i| !taken[i]) else {
-                    let reason = if previous.as_ref().is_some_and(|key| by_identity().get(key) == Some(&None)) {
+                    let reason = if ambiguous || previous.as_ref().is_some_and(|key| by_identity().get(key) == Some(&None)) {
                         "ambiguous"
                     } else if incomplete && (safe(&old).is_err() || !matches!(
                         std::fs::symlink_metadata(path.join(&old)),
@@ -308,7 +320,7 @@ fn reconcile(db: &Connection, task: Task, listing: Listing, pending: &mut Vec<Ta
                     && !container
                     && !e.directory
                     && row.kind == entry_kind(Path::new(&e.name), false)
-                    && old.to_uppercase() == e.name.to_uppercase()
+                    && name_key(&old) == name_key(&e.name)
                     // A staged original must not give its branch to an
                     // unrelated file occupying the old path during recovery.
                     && !(row.has_issues && db.query_row(
@@ -323,7 +335,7 @@ fn reconcile(db: &Connection, task: Task, listing: Listing, pending: &mut Vec<Ta
                     continue;
                 }
                 if same_file_slot || old != e.name || previous.is_none() {
-                    let nk = e.name.to_uppercase();
+                    let nk = name_key(&e.name);
                     if container {
                         db.prepare_cached("UPDATE nodes SET container=?1,container_key=?2,container_file_key=?3,version=version+1 WHERE id=?4")?
                             .execute(params![e.name,nk,e.key,row.uid])?;
@@ -332,6 +344,15 @@ fn reconcile(db: &Connection, task: Task, listing: Listing, pending: &mut Vec<Ta
                         db.prepare_cached("UPDATE nodes SET name=?1,name_key=?2,file_key=?3,version=version+1,kind=?5 WHERE id=?4")?
                             .execute(params![e.name,nk,e.key,row.uid,kind])?;
                     }
+                    dirty = true;
+                } else if !container
+                    && row.kind == "file"
+                    && entry_kind(Path::new(&e.name), e.directory) == "text"
+                {
+                    // Older maps classified CSV and JSON as generic files. Only
+                    // reclassify intact entries after the usual identity checks.
+                    db.prepare_cached("UPDATE nodes SET kind='text',version=version+1 WHERE id=?")?
+                        .execute([&row.uid])?;
                     dirty = true;
                 }
                 if e.directory {
@@ -406,7 +427,7 @@ fn reconcile(db: &Connection, task: Task, listing: Listing, pending: &mut Vec<Ta
                 nid,
                 uid,
                 name,
-                name.to_uppercase(),
+                name_key(&name),
                 kind,
                 key,
                 order,

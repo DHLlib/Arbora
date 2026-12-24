@@ -3,8 +3,9 @@ import {computed, nextTick, onMounted, onUnmounted, ref, watch} from 'vue'
 import {Check, ExternalLink, GripVertical, LoaderCircle, Minus, Save, AlertCircle, Link2} from 'lucide-vue-next'
 import {call, useMind} from './store'
 import type {NodeView, Change} from '../contracts/v1/ipc'
-import type {TextDraft} from './staging'
+import {isTextFormat, textDraftStem, textFormats, type TextDraft, type TextFormat} from './staging'
 
+const modifier = navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl'
 const props = defineProps<{
   node?: NodeView
   draft?: TextDraft
@@ -13,19 +14,24 @@ const props = defineProps<{
   snap: boolean
 }>()
 const emit = defineEmits<{
-  edit: [string, string]
+  edit: [string, string, TextFormat]
   close: [force?: boolean]
   created: [string | undefined]
-  recover: [string, string]
+  recover: [string, string, TextFormat]
   flush: []
   drag: [PointerEvent]
 }>()
 const store = useMind()
 const target = props.node && store.target(props.node.nodeId)
 const file = ref(props.node)
-const extension = file.value?.name.match(/\.[^.]+$/)?.[0] ?? '.txt'
-const stem = (s: string) => s.toLowerCase().endsWith(extension.toLowerCase()) ? s.slice(0,-extension.length) : s
-const title = ref(file.value ? stem(file.value.name) : props.draft?.title ?? '')
+const draftFormat = ref<TextFormat>(props.draft?.format ?? 'txt')
+const extension = computed(() => file.value?.name.match(/\.[^.]+$/)?.[0] ?? '.' + draftFormat.value)
+const format = computed(() => {
+  const suffix = extension.value.slice(1).toLowerCase()
+  return isTextFormat(suffix) ? suffix : 'txt'
+})
+const originalStem = computed(() => file.value?.name.slice(0, -extension.value.length))
+const title = ref(originalStem.value ?? props.draft?.title ?? '')
 const text = ref(props.draft?.text ?? '')
 const original = ref('')
 const contentVersion = ref('')
@@ -33,8 +39,9 @@ const loading = ref(!!file.value), saving = ref(false)
 const error = ref(''), conflict = ref(false)
 const heading = ref<HTMLInputElement>(), body = ref<HTMLTextAreaElement>()
 // Preserve the exact name on content-only edits, including names like notes.txt.txt.
-const originalTitle = computed(() => !!file.value && title.value === stem(file.value.name))
-const filename = computed(() => originalTitle.value ? file.value!.name : stem(title.value.trim()).trim() + extension)
+const originalTitle = computed(() => title.value === originalStem.value)
+const stem = computed(() => originalTitle.value ? title.value : textDraftStem(title.value, format.value))
+const filename = computed(() => stem.value + extension.value)
 const dirty = computed(() => !!file.value && (filename.value !== file.value.name || text.value !== original.value))
 const canEdit = computed(() => !saving.value && !loading.value && (!file.value || !!contentVersion.value))
 const status = computed(() => {
@@ -47,10 +54,18 @@ const status = computed(() => {
 })
 const count = computed(() => text.value.length)
 let disposed = false
-watch([title, text], () => {
-  if (props.draft) emit('edit', title.value, text.value)
+watch([title, text, draftFormat], () => {
+  if (props.draft) emit('edit', title.value, text.value, draftFormat.value)
   if (!conflict.value && canEdit.value) error.value = ''
 }, {flush:'sync'})
+
+function changeFormat(event: Event) {
+  const next = (event.target as HTMLSelectElement).value
+  if (file.value || !isTextFormat(next)) return
+  // A typed suffix matching the old selection should not become part of the new stem.
+  title.value = textDraftStem(title.value, draftFormat.value)
+  draftFormat.value = next
+}
 
 async function readFile() {
   if (!target) return
@@ -62,7 +77,7 @@ async function readFile() {
     if (disposed) return
     if (data.content.kind !== 'text') throw Error('文件类型已改变')
     file.value = node
-    title.value = stem(node.name)
+    title.value = originalStem.value ?? ''
     original.value = text.value = data.content.text
     contentVersion.value = data.contentVersion
     conflict.value = false
@@ -101,7 +116,7 @@ onUnmounted(() => { disposed = true; window.removeEventListener('focus', checkDi
 
 function minimize() {
   if (saving.value) return
-  if (dirty.value) emit('recover', title.value, text.value)
+  if (dirty.value) emit('recover', title.value, text.value, format.value)
   else emit('close', true)
 }
 async function save(close = false): Promise<boolean> {
@@ -116,7 +131,7 @@ async function save(close = false): Promise<boolean> {
     return true
   }
   if (!canEdit.value || conflict.value) return false
-  if (filename.value === extension) {
+  if (!stem.value) {
     error.value = '请输入文件名'
     heading.value?.focus()
     return false
@@ -127,7 +142,7 @@ async function save(close = false): Promise<boolean> {
   try {
     if (!target && props.parent) {
       const plan = await store.plan({op:'create',parentId:props.parent.nodeId,
-        draft:{kind:'text',title:stem(filename.value),text:text.value},conflict:'fail'})
+        draft:{kind:'text',title:stem.value,text:text.value,format:format.value},conflict:'fail'})
       const created = await store.commit(plan)
       emit('created', created?.nodeId)
       return true
@@ -160,7 +175,7 @@ async function save(close = false): Promise<boolean> {
       const updated = await store.commit(await store.plan(rename))
       if (!updated || updated.nodeId !== node.nodeId) throw Error('请重新打开文件检查名称')
       file.value = updated
-      title.value = stem(updated.name)
+      title.value = originalStem.value ?? ''
     } else await store.reload()
     if (close) emit('close', true)
     return true
@@ -214,7 +229,10 @@ defineExpose({save, minimize, dirty, saving, hotkey, toggleBranch})
       <button v-if="draft && !parent" class="grip" title="拖动文本卡片" @pointerdown="emit('drag',$event)"><GripVertical/></button>
       <span class="type-t">T</span>
       <input v-model="title" ref="heading" class="note-title" aria-label="文件名" placeholder="未命名文本" maxlength="240" :disabled="!canEdit" spellcheck="false">
-      <span class="ext" v-if="originalTitle || !title.toLowerCase().endsWith(extension.toLowerCase())">{{ extension }}</span>
+      <select v-if="!node" class="note-format" aria-label="文本格式" :value="draftFormat" :disabled="!canEdit" @change="changeFormat">
+        <option v-for="item in textFormats" :key="item" :value="item">{{ item.toUpperCase() }}</option>
+      </select>
+      <span v-else-if="originalTitle || !title.trimEnd().toLowerCase().endsWith(extension.toLowerCase())" class="ext">{{ extension }}</span>
       <button v-if="node" title="用系统程序打开" :disabled="saving" @click="systemOpen"><ExternalLink/></button>
       <button :disabled="saving" :title="dirty?'暂存修改并收起 (Esc)':'收起 (Esc)'" aria-label="收起文本卡片" @click="minimize"><Minus/></button>
     </header>
@@ -227,13 +245,13 @@ defineExpose({save, minimize, dirty, saving, hotkey, toggleBranch})
         <span>{{ status }}</span>
       </span>
       <span class="count">{{ count }} 字</span>
-      <button v-if="parent" class="action confirm-create" :disabled="!canEdit" title="Ctrl + Enter" @click="save()">确认创建</button>
+      <button v-if="parent" class="action confirm-create" :disabled="!canEdit" :title="modifier + ' + Enter'" @click="save()">确认创建</button>
       <button v-else-if="!node" class="action" @click="minimize">收起</button>
       <template v-else-if="conflict || (!loading && !contentVersion)">
         <button class="reload" @click="reloadFile">重读</button>
         <button v-if="dirty" class="action" @click="minimize">暂存副本</button>
       </template>
-      <button v-else class="action note-save" :disabled="!canEdit || !dirty" title="Ctrl + S" @click="save()"><Save/>保存</button>
+      <button v-else class="action note-save" :disabled="!canEdit || !dirty" :title="modifier + ' + S'" @click="save()"><Save/>保存</button>
     </footer>
   </section>
 </template>
@@ -264,6 +282,8 @@ defineExpose({save, minimize, dirty, saving, hotkey, toggleBranch})
   input,textarea { background:transparent; color:inherit; outline:none; border:none; min-width:0; flex:1; }
   input { font-size:15px; font-weight:600; padding:4px 0; }
   input:focus { box-shadow:inset 0 -1px var(--brand); }
+  .note-format { flex:none; padding:4px 6px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--ink); font-size:12px; }
+  .note-format:focus-visible { outline:2px solid var(--brand); }
   textarea { resize:none; padding:12px 16px; min-height:42px; font-size:14px; line-height:1.65; overscroll-behavior:contain; }
   .ext,.count,.note-status { font-size:11px;color:var(--muted); }
   button { border:0;border-radius:7px;background:none;color:var(--muted);padding:6px;display:inline-flex;align-items:center;gap:5px; }

@@ -1,12 +1,17 @@
-//! Windows directory enumeration. Keep file keys compatible with disk::key.
+//! Directory enumeration. Keep file keys compatible with disk::key.
 use crate::disk::*;
+use std::{fs, path::Path};
+#[cfg(windows)]
+use crate::platform::handle_key;
+#[cfg(windows)]
 use std::{
-    fs::{self, File},
+    fs::File,
     io,
     mem::{offset_of, size_of},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::*;
 
 pub struct Entry {
@@ -21,9 +26,21 @@ pub struct Listing {
 }
 
 impl Listing {
+    fn eligible(&mut self, name: &str, directory: bool) -> bool {
+        if internal_name(name) || (!directory && office_owner_name(name)) {
+            return false;
+        }
+        if safe(name).is_err() {
+            self.incomplete = true;
+            return false;
+        }
+        true
+    }
+
+    #[cfg(windows)]
     fn accept(&mut self, path: &Path, name: String, attrs: u32, identity: Option<String>) {
         let directory = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
-        if (!directory && office_owner_name(&name)) || safe(&name).is_err() {
+        if !self.eligible(&name, directory) {
             return;
         }
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -41,6 +58,7 @@ impl Listing {
         }
     }
 
+    #[cfg(windows)]
     fn fallback(path: &Path) -> R<Self> {
         use std::os::windows::fs::MetadataExt;
         let mut out = Self::default();
@@ -56,13 +74,16 @@ impl Listing {
 }
 
 // One aligned buffer per scan, reused for every directory.
+#[cfg(windows)]
 pub struct Reader(Vec<u64>);
+#[cfg(windows)]
 impl Default for Reader {
     fn default() -> Self {
         Self(vec![0; 8192])
     }
 }
 
+#[cfg(windows)]
 impl Reader {
     pub fn list(&mut self, root: &Path, path: &Path, expected: &str) -> R<Listing> {
         let dir = File::options()
@@ -162,4 +183,75 @@ impl Reader {
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+pub struct Reader;
+
+#[cfg(unix)]
+impl Reader {
+    pub fn list(&mut self, root: &Path, path: &Path, expected: &str) -> R<Listing> {
+        let dir = crate::platform::open_directory(path)?;
+        let check = || -> R<()> {
+            if !path.starts_with(root) || fs::canonicalize(path)? != path {
+                return err("OUTSIDE_ROOT", "扫描目录路径已改变");
+            }
+            if opened_key(&dir)? != expected || key(path)? != expected {
+                return err("SOURCE_CHANGED", "扫描期间目录已变化，请重新核对");
+            }
+            Ok(())
+        };
+        check()?;
+        let mut out = Listing::default();
+        for item in fs::read_dir(path)? {
+            let Ok(item) = item else {
+                out.incomplete = true;
+                continue;
+            };
+            let Ok(name) = item.file_name().into_string() else {
+                out.incomplete = true;
+                continue;
+            };
+            if internal_name(&name) {
+                continue;
+            }
+            let Ok(meta) = normal(&item.path()) else {
+                out.incomplete = true;
+                continue;
+            };
+            let directory = meta.is_dir();
+            if out.eligible(&name, directory) {
+                out.entries.push(Entry {
+                    name, directory, key: crate::platform::metadata_key(&meta),
+                });
+            }
+        }
+        check()?;
+        Ok(out)
+    }
+}
+
+// Cross-platform copies retain v1 names and IDs. Both kinds of sibling slot
+// must change in one transaction, including lazy or currently missing entries.
+pub(crate) fn rekey_names(tx: &rusqlite::Transaction<'_>) -> R<()> {
+    let mut select = tx.prepare(
+        "SELECT rowid,name,container FROM nodes WHERE parent_id IS NOT NULL ORDER BY rowid",
+    )?;
+    let mut update = tx.prepare("UPDATE nodes SET name_key=?,container_key=? WHERE rowid=?")?;
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        let container: Option<String> = row.get(2)?;
+        let result = update.execute(rusqlite::params![
+            name_key(&name), container.as_deref().map(name_key), row.get::<_, i64>(0)?
+        ]);
+        if let Err(e) = result {
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+                return err("NAME_CONFLICT", "项目中的名称在当前平台发生冲突，已保留原名称和关联");
+            }
+            return Err(e.into());
+        }
+    }
+    Ok(())
 }

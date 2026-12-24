@@ -131,6 +131,9 @@ impl Inner {
     }
 
     fn issue(&mut self, p: PathBuf) -> R<V> {
+        if p.to_str().is_none() {
+            return err("INVALID_ARGUMENT", "暂不支持非 UTF-8 的来源路径");
+        }
         normal(&p)?;
         let source_id = id();
         let k = key(&p)?;
@@ -318,7 +321,8 @@ impl Service {
         });
         Ok(reference)
     }
-    fn open_project(&self, app: &AppHandle, st: &mut Inner, path: &std::path::Path, bind: bool) -> R<V> {
+    fn open_project(&self, app: &AppHandle, st: &mut Inner, path: &std::path::Path, bind: bool,
+        pin: Option<&crate::recent_projects::IndexPin>) -> R<V> {
         if st.project.is_some() {
             return err("INDEX_BUSY", "请先关闭当前项目");
         }
@@ -331,10 +335,11 @@ impl Service {
         let inbox = changed.clone();
         // Subscribe before the first directory snapshot, including on reopen.
         // Changes during startup are queued until the initial job finishes.
+        normal(path)?;
         let watch_path = fs::canonicalize(path)?;
         let root = watch_path.clone();
         let watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            notify::RecommendedWatcher::new(move |event: notify::Result<notify::Event>| {
                 let mut guard = inbox.lock().unwrap();
                 match event {
                     Ok(e) if !e.need_rescan() && !e.paths.is_empty() => {
@@ -344,12 +349,13 @@ impl Service {
                         if let Some(paths) = guard.as_mut() {
                             for path in e.paths {
                                 if let Ok(relative) = path.strip_prefix(&root) {
-                                    if relative.iter().any(|s| {
-                                        s.to_string_lossy()
-                                            .to_uppercase()
-                                            .starts_with(".FILEMIND")
-                                    }) {
+                                    if relative.iter().any(|s| s.to_str().is_some_and(internal_name)) {
                                         continue;
+                                    }
+                                    if relative.parent().is_some_and(|parent| parent.iter()
+                                        .any(|s| !s.to_str().is_some_and(|n| safe(n).is_ok()))) {
+                                        *guard = None;
+                                        break;
                                     }
                                 }
                                 if let Some(parent) = path.parent() {
@@ -367,11 +373,14 @@ impl Service {
                 if !guard.as_ref().is_some_and(HashSet::is_empty) {
                     let _ = tx.try_send(());
                 }
-            }).and_then(|mut watcher| {
+            }, notify::Config::default().with_follow_symlinks(false)).and_then(|mut watcher| {
                 watcher.watch(&watch_path, notify::RecursiveMode::Recursive)?;
                 Ok(watcher)
             });
-        let (p, scan) = Project::open_with_scan(path, bind)?;
+        let (p, scan) = match pin {
+            Some(pin) => Project::open_pinned(path, false, &path.join(".filemind"), Some(pin))?,
+            None => Project::open_with_scan(path, bind)?,
+        };
         let first = p.page(&json!({"nodeId":p.rid,"limit":100,"cursor":null}), false)?;
         let sid = p.session.clone();
         st.watcher = watcher.ok();
@@ -432,8 +441,8 @@ impl Service {
                 if st.project.is_some() {
                     return err("INDEX_BUSY", "请先关闭当前项目");
                 }
-                let (root, _pin) = crate::recent_projects::resolve(&recent_file(app)?, field(d, "recentId")?)?;
-                return self.open_project(app, st, &root, false);
+                let (root, pin) = crate::recent_projects::resolve(&recent_file(app)?, field(d, "recentId")?)?;
+                return self.open_project(app, st, &root, false, Some(&pin));
             }
             "appearance_get" | "appearance_set" => {
                 return appearance(app, d, cmd == "appearance_set")
@@ -445,12 +454,10 @@ impl Service {
                 let bind = !db.try_exists()?;
                 let mut status = if bind { "new" } else { "ready" };
                 if !bind {
-                    normal(&db)?;
-                    match rusqlite::Connection::open_with_flags(
+                    match open_index_file(
                         &db,
                         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                     )
-                    .map_err(Fault::from)
                     .and_then(|db| validate(&db))
                     {
                         Ok(()) => {}
@@ -494,7 +501,7 @@ impl Service {
                     return Err(invalid());
                 }
                 let path = st.source(&sid)?;
-                return self.open_project(app, st, &path, bind);
+                return self.open_project(app, st, &path, bind, None);
             }
             _ => {}
         }
@@ -536,6 +543,14 @@ impl Service {
                 Ok(json!({"closed":true}))
             }
             "nodes_search" => p.page(d, true),
+            "directory_info" => p.directory_info(field(d, "nodeId")?),
+            "directory_describe" => {
+                let result = p.describe_directory(field(d, "nodeId")?, d)?;
+                if result["revision"] != rev {
+                    tree(app, p, "user");
+                }
+                Ok(result)
+            }
             "nodes_children" => {
                 let uid = field(d, "nodeId")?;
                 let node = p.get(uid)?;
@@ -708,16 +723,8 @@ impl Service {
                             return Ok(json!({"launched":true}));
                         }
                         let path = checked_path(app, p, uid, rev)?;
-                        let clean = path
-                            .to_string_lossy()
-                            .trim_start_matches(r"\\?\")
-                            .to_owned();
                         match field(d, "action")? {
-                            "reveal" => {
-                                std::process::Command::new("explorer.exe")
-                                    .arg(format!("/select,{clean}"))
-                                    .spawn()?;
-                            }
+                            "reveal" => crate::platform::reveal(&path)?,
                             "open" => match kind(&path) {
                                 "url" => {
                                     let v = read(&path)?.0;
@@ -731,7 +738,7 @@ impl Service {
                                 {
                                     return err("FORBIDDEN", "该类型仅支持在资源管理器中定位")
                                 }
-                                _ => open::that_detached(clean)?,
+                                _ => crate::platform::open_path(&path)?,
                             },
                             _ => return Err(invalid()),
                         }
@@ -813,7 +820,7 @@ impl Service {
         let window_write = matches!(cmd, "project_open" | "project_pick_open"
             | "project_recent_open" | "project_close" | "appearance_set");
         let session_write = matches!(cmd, "node_title" | "node_collapse" | "change_commit"
-            | "content_write" | "sync_scan" | "issue_ignore");
+            | "directory_describe" | "content_write" | "sync_scan" | "issue_ignore");
         if window_write {
             state.window_replies.prepare().map_err(fail)?;
         } else if session_write {
@@ -821,13 +828,13 @@ impl Service {
         }
         let result = if cmd == "sources_pick" {
             drop(state);
-            #[cfg(test)]
+            #[cfg(all(test, windows))]
             let selected = if let Some(fixture) = app.try_state::<desktop_test::Fixture>() {
                 Ok(vec![fixture.next()])
             } else {
                 pick_sources(&app, d)
             };
-            #[cfg(not(test))]
+            #[cfg(not(all(test, windows)))]
             let selected = pick_sources(&app, d);
             state = self.inner.lock().unwrap();
             selected.and_then(|selected| {
@@ -840,20 +847,20 @@ impl Service {
             })
         } else if cmd == "project_pick_open" && state.project.is_none() {
             drop(state);
-            #[cfg(test)]
+            #[cfg(all(test, windows))]
             let selected = if let Some(fixture) = app.try_state::<desktop_test::Fixture>() {
                 Ok(Some(fixture.next()))
             } else {
-                crate::root_picker::pick(&app)
+                crate::platform::pick(&app)
             };
-            #[cfg(not(test))]
-            let selected = crate::root_picker::pick(&app);
+            #[cfg(not(all(test, windows)))]
+            let selected = crate::platform::pick(&app);
             state = self.inner.lock().unwrap();
             selected.and_then(|path| match path {
                 None => Ok(V::Null),
                 Some(root) => {
                     let bind = !root.join(".filemind").try_exists()?;
-                    self.open_project(&app, &mut state, &root, bind)
+                    self.open_project(&app, &mut state, &root, bind, None)
                 }
             })
         } else if cmd == "project_pick_open" {
@@ -882,7 +889,7 @@ macro_rules! endpoints{
   }
  }
 }
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod desktop_test;
 
 #[test]
@@ -933,9 +940,9 @@ mod issue_command_tests {
 fn configure_window(context: &mut tauri::Context<tauri::Wry>) {
     // Relative app directory overrides resolve against the executable, even
     // when Explorer or a shortcut supplies a different working directory.
-    #[cfg(feature = "portable")]
+    #[cfg(all(windows, feature = "portable"))]
     let profile = Some(PathBuf::from(crate::portable::DATA_DIR));
-    #[cfg(not(feature = "portable"))]
+    #[cfg(not(all(windows, feature = "portable")))]
     let profile = std::env::var_os("FILEMIND_DATA_DIR").map(PathBuf::from);
     if let Some(dir) = profile {
         context.config_mut().app.app_directories_override =
@@ -947,8 +954,7 @@ fn configure_window(context: &mut tauri::Context<tauri::Wry>) {
 }
 
 fn show_main(app: &tauri::App) -> tauri::Result<()> {
-    // Match WebView2's native double-click interval before committing a single click.
-    let interval = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    let interval = crate::platform::double_click_ms();
     tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
         .initialization_script(format!("window.fileMindDoubleClickMs={interval};"))
         .build()?;
@@ -956,7 +962,9 @@ fn show_main(app: &tauri::App) -> tauri::Result<()> {
 }
 
 fn startup_failed(error: impl std::fmt::Display) -> ! {
-    let hint = if cfg!(feature = "portable") {
+    let hint = if cfg!(unix) {
+        "请检查应用数据目录的写入权限、桌面会话和系统 WebView 运行环境。"
+    } else if cfg!(feature = "portable") {
         "请把压缩包完整解压到可写目录，确认能在程序旁创建 .filemind-data 文件夹，并检查 WebView2 运行时。"
     } else {
         "请检查应用数据目录的写入权限和 WebView2 运行时。"
@@ -972,7 +980,7 @@ fn startup_failed(error: impl std::fmt::Display) -> ! {
 }
 
 pub fn run() {
-    #[cfg(feature = "portable")]
+    #[cfg(all(windows, feature = "portable"))]
     if let Err(error) =
         std::env::current_exe().and_then(|exe| crate::portable::configure_sqlite(&exe))
     {
@@ -1029,6 +1037,8 @@ endpoints!(
     project_close,
     nodes_children,
     nodes_search,
+    directory_info,
+    directory_describe,
     node_get,
     node_title,
     node_collapse,

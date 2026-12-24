@@ -1,5 +1,7 @@
 use super::*;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 // TempDir's recursive drop could erase unrelated files placed in the staging
@@ -12,10 +14,14 @@ pub(super) struct Staging {
 
 impl Staging {
     pub(super) fn new(project: &Path) -> R<Self> {
-        let root = tempfile::Builder::new()
-            .prefix(".filemind-stage-")
-            .tempdir_in(project)?
-            .keep();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".filemind-stage-").rand_bytes(6);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let root = builder.tempdir_in(project)?.keep();
         let identity = key(&root)?;
         Ok(Self {
             root,
@@ -33,15 +39,24 @@ impl Staging {
         path: &Path,
         write: impl FnOnce(&mut fs::File) -> R<()>,
     ) -> R<()> {
-        // Exclude replacement and other writers through the final identity
-        // check, including cancellation and partial writes.
-        let mut out = fs::File::options()
-            .create_new(true)
-            .write(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(path)?;
+        let mut options = fs::File::options();
+        #[cfg(windows)]
+        options.share_mode(FILE_SHARE_READ);
+        let mut out = options.create_new(true).write(true).open(path)?;
         let result = write(&mut out);
+        #[cfg(windows)]
         self.track(path)?;
+        #[cfg(unix)]
+        {
+            // Derive the cleanup stamp from our own handle. Unix allows a
+            // different file to take the same path even while this is open.
+            let meta = out.metadata()?;
+            let expected = format!("{}-{}-{:?}", opened_key(&out)?, meta.len(), meta.modified()?);
+            if stamp(path)? != expected {
+                return err("SOURCE_CHANGED", "暂存文件已被替换，保留现场");
+            }
+            self.entries.push((path.to_owned(), expected, false));
+        }
         result
     }
 

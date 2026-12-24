@@ -1,6 +1,6 @@
 # FileMind 前后端接口契约 v1
 
-本契约定义离线 Windows 客户端内部的 Vue ↔ Rust 通信。所有调用经 Tauri 2 IPC，无 HTTP 服务、端口或远程账号。接口版本为 1。配套 [技术设计](FileMind-Design.md)、[类型定义](contracts/v1/ipc.ts)、[可复用报文](contracts/v1/examples.json) 和 [SQLite 结构](contracts/v1/index.sql)。
+本契约定义离线桌面客户端内部的 Vue ↔ Rust 通信。所有调用经 Tauri 2 IPC，无 HTTP 服务、端口或远程账号。接口版本为 1，独立于 SQLite 的 `user_version`。配套 [技术设计](FileMind-Design.md)、[类型定义](contracts/v1/ipc.ts)、[可复用报文](contracts/v1/examples.json)、[基础结构](contracts/v1/index.sql) 和 [目录描述升级脚本](contracts/v2/descriptions.sql)。
 
 **约定优先级。** `ipc.ts` 定义命令名、字段、枚举、必填项与可空性，本文规定语义、授权、时序与错误。修改任何一侧时同时更新另一侧和测试向量。示例中的短 ID 仅用于说明，调用者应将所有 ID 作为不透明字符串。
 
@@ -85,7 +85,9 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 | 命令 | data 入参 | data 成功值 | 行为 |
 | --- | --- | --- | --- |
 | `nodes_children` | `Target + PageQuery` | `Page<NodeView>` | 只读直接子项。未扫描的 lazy 目录首次请求触发后台扫描，返回当前页与节点状态变化通知 |
-| `nodes_search` | `Session + PageQuery + query` | `Page<SearchResult> + partial` | 按已索引的真实名称搜索，使用 SQLite 的 `lower` 比较，旧标题不参与。每项在 `NodeView` 上增加只读的 `relativePath`，显示相对项目根目录的磁盘路径，含文件扩展名和实际伴生目录名。定位仍使用 `nodeId`。存在未索引范围时 `partial=true` |
+| `nodes_search` | `Session + PageQuery + query` | `Page<SearchResult> + partial + coverage?` | 按已索引的真实名称搜索，使用 SQLite 的 `lower` 比较，旧标题不参与。返回含真实伴生目录和扩展名的相对磁盘路径 `relativePath`。定位使用 `nodeId` |
+| `directory_info` | `Target` | `DirectoryInfo` | 读取根、普通目录或文件的伴生目录描述，返回项目修订、节点版本和升级标志。身份不符或无法验证时，仅在 `previousDescription` 中保留旧值 |
+| `directory_describe` | `Versioned + description + confirmUpgrade? + confirmIdentity?` | `Snapshot + version` | 校验节点版本与目录身份，原子保存或清除描述。发生变化时递增节点版本和项目修订 |
 | `node_get` | `Target` | `NodeResult + ancestors` | 祖先 ID 从根到直接父节点。根的祖先为空。用于定位搜索结果 |
 | `node_title` | `Versioned + Title` | `NodeResult` | 仅在用户明确确认清除旧标题时发送 `auto`。已无旧值或原样回传旧值时不写入。新增或更改自定义标题返回 `FORBIDDEN`。此命令不会重命名磁盘对象 |
 | `node_collapse` | `Versioned + collapsed` | `NodeResult` | 设置本次会话的展开或折叠值。仍校验节点版本。定位到子项可依次展开祖先 |
@@ -94,7 +96,11 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 | `content_write` | `Versioned + contentVersion, content` | `NodeResult + DocumentValue` | 同时核对两种版本和内容类型，保存并返回新快照。冲突时保留编辑草稿 |
 | `image_preview` | `Target + maxEdge` | `{ mime, base64 }` | 按需生成 PNG 预览。最长边 32–2048 像素，解码或输出超限返回 `UNSUPPORTED_CONTENT` |
 
-首版编辑器支持 UTF-8 文本，保存保留原 BOM 与换行约定。文本上限 2 MiB，超限提供外部打开。网址限完整 HTTP(S)，上限 8192 个 UTF-8 字节，不直接执行 `.url` 中的附加指令。图片返回纯 Base64，无 Data URL 前缀，压缩后 PNG 上限 2 MiB。预览不覆盖原图。
+搜索分页使用 `nextCursor`，遇 `CURSOR_STALE` 从第一页重新读取。新版返回 `coverage`，按可见索引节点统计待核对、核对中、不完整、已排除的范围（`unscanned`、`scanning`、`incomplete`、`excluded`）。任一非零时 `partial=true`。可见冲突节点 `conflicts` 和未忽略告警 `issues` 单独统计，分页剩余量不影响覆盖判断。
+
+目录描述最长 4096 个 Unicode 标量值，不允许空字符，全空白按清除处理。只读、空值未变或取消均不升级。首次写入非空描述需要用户明确同意 `confirmUpgrade=true`，否则返回 `FORBIDDEN`。建表、切换到 SQLite 第 2 版和保存描述同事务完成。只支持第 1 版的客户端此后无法打开项目，清空描述也不会降级。原描述身份不符时须先核对，替换旧值还需 `confirmIdentity=true`，否则返回 `REPAIR_REQUIRED`。身份不明或状态异常时禁止写入。
+
+编辑器支持 TXT、Markdown、CSV、JSON 的 UTF-8 纯文本，保存保留原 BOM 与换行约定。文本上限 2 MiB，超限提供外部打开。网址限完整 HTTP(S)，上限 8192 个 UTF-8 字节，不直接执行 `.url` 中的附加指令。图片返回纯 Base64，无 Data URL 前缀，压缩后 PNG 上限 2 MiB。预览不覆盖原图。
 
 ### 变更、核对与外观
 
@@ -117,12 +123,12 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 
 | change.op | 必填字段（不含 op） | 预检及完成效果 |
 | --- | --- | --- |
-| `create` | `parentId, draft, conflict` | 新建目录、文本、Word、Excel、PPT 或网址。`draft` 的 `kind` 为 `text` 时接受 `{ kind:'text', title:string, text?:string }`，`text` 省略或为 `""` 均新建空正文；`text` 按 UTF-8 字节计上限 2 MiB，超限返回 `UNSUPPORTED_CONTENT`，非字符串（含 `null`）返回 `INVALID_ARGUMENT`。`kind` 为 `url` 时额外必填 `url`，`directory`、`docx`、`xlsx`、`pptx`、`url` 均禁止携带 `text` 字段（含 `null`），违反时返回 `INVALID_ARGUMENT`。提交时正文连同暂存文件一起写入并同步后再移动到目标路径，省略 `text` 的旧调用保持兼容。扩展名按类型生成，图片走 import |
+| `create` | `parentId, draft, conflict` | 新建目录、文本、Word、Excel、PPT 或网址。仅 `kind='text'` 接受可选的 `text` 和 `format`，格式为 `txt`（默认）、`md`、`csv` 或 `json`，扩展名按格式生成。省略正文或给空串均新建空正文，非字符串和无效格式返回 `INVALID_ARGUMENT`。正文按 UTF-8 计上限 2 MiB，超限返回 `UNSUPPORTED_CONTENT`。提交时先写入并同步暂存文件，再移动到目标路径。网址须填 `url`，图片走 import |
 | `import` | `parentId, sourceId, indexMode, conflict` | 每次一个顶层项，只复制。文件传 full。目录默认 full，其他模式只影响索引深度。运行中应用目录直接拒绝 |
 | `rename` | `nodeId, newName, title, conflict` | `newName` 是含原扩展名的单段名称。根禁止。v1 的 `title` 字段原样回传旧值或传 `auto`，两者均保留原有旧标题。试图同时新增或更改旧标题返回 `FORBIDDEN` |
 | `move` | `nodeId, parentId, beforeId, conflict` | 在目标父节点下插到锚点之前，null 表示末尾。锚点必须是目标直接子项且不能指向自身。禁止移动根或形成环 |
 | `trash` | `nodeId` | 仅回收，禁止根。计划必须含实际后代数和未收录数量。用户核对完整清单后才允许确认 |
-| `attach` | `nodeId, directoryId` | 将同级普通目录转为文件或网址的伴生目录，原目录节点退出树，子项 ID 保持不变。目录须为完整索引且核对完成。存在自定义标题、异常或未解决告警时返回 `REPAIR_REQUIRED`，保留原目录信息 |
+| `attach` | `nodeId, directoryId` | 将同级普通目录转为文件或网址的伴生目录，原目录节点退出树，子项 ID 保持不变。描述及其目录身份同事务转交伴生目录。目录须为完整索引且核对完成。存在自定义标题、异常或未解决告警时返回 `REPAIR_REQUIRED`，保留原目录信息 |
 | `relink` | `nodeId, part, sourceId` | 为缺失或冲突对象指定已确认目标。限制在当前项目、同一物理父目录、类型兼容且未被占用，禁止跨项目写入 |
 | `indexMode` | `nodeId, mode` | 只作用于非根目录。已有子项时禁止切为 entryOnly。切到 full 后补齐扫描，不删除真实资料 |
 

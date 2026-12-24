@@ -5,7 +5,6 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
-    os::windows::io::{FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
 };
 pub struct Project {
@@ -16,30 +15,7 @@ pub struct Project {
     pub project_id: String,
     // Owned by this open project only. The service already serializes access.
     expanded: RefCell<HashSet<String>>,
-    _lock: OwnedHandle,
-}
-// A project can be opened from different portable copies, with different
-// profile and temporary directories. Keep the reservation in Windows instead.
-fn reserve_project(root: &Path) -> R<OwnedHandle> {
-    use windows_sys::Win32::{
-        Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
-        System::Threading::CreateMutexW,
-    };
-    let name: Vec<u16> = format!(r"Global\FileMind.Project.{}", key(root)?)
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    // We only need object existence, never thread-affine mutex ownership.
-    let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if raw.is_null() {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-    if existing {
-        return err("INDEX_BUSY", "该项目已由另一窗口打开");
-    }
-    Ok(handle)
+    _lock: crate::platform::ProjectLock,
 }
 // Keep the original IDs, titles and file keys for recovery. An ignored warning
 // still describes a missing path. Losing a companion hides its children only.
@@ -60,7 +36,7 @@ pub fn add(db: &Connection, uid: &str, parent: &str, p: &Path, mode: &str) -> R<
     let k = kind(p);
     let mode = if k == "directory" { mode } else { "full" };
     db.execute("INSERT INTO nodes(id,parent_id,name,name_key,kind,file_key,sort_key,scan,index_mode) VALUES(?1,?2,?3,?4,?5,?6,(SELECT coalesce(max(sort_key),0)+1024 FROM nodes WHERE parent_id=?2),?7,?8)",
- params![uid,parent,n,n.to_uppercase(),k,key(p)?,if mode=="entryOnly"{"excluded"}else if k=="directory"{"unscanned"}else{"complete"},mode])?;
+ params![uid,parent,n,name_key(&n),k,key(p)?,if mode=="entryOnly"{"excluded"}else if k=="directory"{"unscanned"}else{"complete"},mode])?;
     Ok(())
 }
 pub fn bump(db: &Connection, uid: &str) -> R<()> {
@@ -84,9 +60,14 @@ pub(crate) fn validate_legacy_title(node: &V, d: &V) -> R<()> {
         _ => Err(invalid()),
     }
 }
+mod descriptions;
 pub fn validate(db: &Connection) -> R<()> {
+    let version = descriptions::format_version(db)?;
     if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != 0x464D4E44
-        || db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 1
+        || !matches!(version, 1 | 2)
+        || (version == 2 && db.prepare(
+            "SELECT node_id,description,directory_key FROM directory_descriptions LIMIT 0"
+        ).is_err())
     {
         return err("INDEX_INVALID", "不支持此索引，已保留原件");
     }
@@ -164,19 +145,28 @@ impl Project {
         Self::open_index(dir, bind, &dir.join(".filemind"))
     }
     pub(crate) fn open_index(dir: &Path, bind: bool, index: &Path) -> R<(Self, Scan)> {
+        Self::open_pinned(dir, bind, index, None)
+    }
+    pub(crate) fn open_pinned(dir: &Path, bind: bool, index: &Path,
+        pin: Option<&crate::recent_projects::IndexPin>) -> R<(Self, Scan)> {
         normal(dir)?;
         let root = fs::canonicalize(dir)?;
+        if root.to_str().is_none() {
+            return err("INVALID_ARGUMENT", "暂不支持非 UTF-8 的项目路径");
+        }
         // Production stores .filemind in the root. A benchmark operating on a
         // private database copy must never reserve the user's live session.
-        let lock = reserve_project(index.parent().ok_or_else(invalid)?)?;
+        let lock = crate::platform::reserve_project(index.parent().ok_or_else(invalid)?)?;
         if bind {
             if root.join(".filemind.json").try_exists()? {
                 return err("INDEX_INVALID", "检测到旧索引，未修改文件");
             }
             fs::File::create_new(index)?;
         }
-        normal(index)?;
-        let db = Connection::open_with_flags(index, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let db = open_index_file(index, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if let Some(pin) = pin {
+            pin.verify(index, &db)?;
+        }
         db.execute_batch(
             "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
         )?;
@@ -213,6 +203,9 @@ impl Project {
                 })?;
         if old.as_deref() != Some(root_key.as_str()) {
             let t = this.db.unchecked_transaction()?;
+            if old.as_deref().is_none_or(|k| k.starts_with("unix:") != cfg!(unix)) {
+                crate::directory::rekey_names(&t)?;
+            }
             // A copied project cannot prove that an interrupted operation's
             // original was restored simply because the name matches.
             t.execute(
@@ -529,7 +522,7 @@ impl Project {
                 parts.push(".");
             }
             parts.reverse();
-            item["relativePath"] = V::String(parts.join("\\"));
+            item["relativePath"] = V::String(parts.join(std::path::MAIN_SEPARATOR_STR));
         }
         Ok(())
     }
@@ -579,15 +572,27 @@ impl Project {
         }
         let mut page = json!({"items":items,"revision":rev,"nextCursor":cursor});
         if search {
-            page["partial"] = json!(self.db.query_row(
-                &format!("{HIDDEN} SELECT EXISTS(SELECT 1 FROM nodes WHERE scan!='complete' AND id NOT IN hidden)"),
-                [],
-                |r| r.get::<_, bool>(0)
-            )?)
+            let coverage = self.db.query_row(
+                &format!("{HIDDEN} SELECT
+                    count(*) FILTER (WHERE scan='unscanned'),
+                    count(*) FILTER (WHERE scan='scanning'),
+                    count(*) FILTER (WHERE scan='incomplete'),
+                    count(*) FILTER (WHERE scan='excluded'),
+                    count(*) FILTER (WHERE state='conflict'),
+                    (SELECT count(*) FROM issues WHERE ignored=0)
+                    FROM nodes WHERE id NOT IN hidden"),
+                [], |r| Ok([r.get::<_,i64>(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?])
+            )?;
+            page["partial"] = json!(coverage[..4].iter().any(|&count| count > 0));
+            let [unscanned, scanning, incomplete, excluded, conflicts, issues] = coverage;
+            page["coverage"] = json!({ "unscanned":unscanned, "scanning":scanning,
+                "incomplete":incomplete, "excluded":excluded, "conflicts":conflicts, "issues":issues });
         }
         Ok(page)
     }
 }
+#[cfg(test)]
+mod description_tests;
 #[cfg(test)]
 mod view_tests;
 #[cfg(test)]

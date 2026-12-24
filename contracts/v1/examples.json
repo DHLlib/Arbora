@@ -512,5 +512,31 @@
         "revision": 13
       }
     }
+  },
+  {
+    "command": "directory_info",
+    "args": {
+      "request": {
+        "apiVersion": 1, "requestId": "req-13",
+        "data": { "sessionId": "s2", "nodeId": "folder" }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1, "requestId": "req-13",
+      "data": { "revision": 3, "version": 1, "description": "", "previousDescription": null, "needsUpgrade": true }
+    }
+  },
+  {
+    "command": "directory_describe",
+    "args": {
+      "request": {
+        "apiVersion": 1, "requestId": "req-14",
+        "data": { "sessionId": "s2", "nodeId": "folder", "expectedVersion": 1, "description": "合同原件", "confirmUpgrade": true }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1, "requestId": "req-14",
+      "data": { "revision": 4, "version": 2 }
+    }
   }
 ]

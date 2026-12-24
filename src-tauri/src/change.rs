@@ -18,6 +18,8 @@ mod recovery_tests;
 #[cfg(test)]
 mod safety_tests;
 mod staging;
+#[cfg(test)]
+mod text_format_tests;
 
 #[derive(Clone)]
 pub struct Plan {
@@ -99,21 +101,19 @@ impl Project {
         let filename = match op {
             "create" => {
                 let d = &c["draft"];
-                draft_text(d)?;
+                let (ext, _) = draft_fields(d)?;
                 let t = field(d, "title")?.trim();
-                safe(t)?;
-                let ext = match field(d, "kind")? {
-                    "directory" => "",
-                    "text" => ".txt",
-                    "url" => {
-                        url(field(d, "url")?)?;
-                        ".url"
-                    }
-                    "docx" => ".docx",
-                    "xlsx" => ".xlsx",
-                    "pptx" => ".pptx",
-                    _ => return Err(invalid()),
+                let t = if d["kind"] == "text" {
+                    t.rsplit_once('.')
+                        .filter(|(_, suffix)| suffix.eq_ignore_ascii_case(&ext[1..]))
+                        .map_or(t, |(stem, _)| stem.trim_end())
+                } else {
+                    t
                 };
+                safe(t)?;
+                if d["kind"] == "url" {
+                    url(field(d, "url")?)?;
+                }
                 format!("{t}{ext}")
             }
             "import" => {
@@ -286,7 +286,7 @@ impl Project {
             }
         }
         let indexed_target = |owner: &str, path: &Path| -> R<Option<(String, String, String)>> {
-            let target_key = name(path)?.to_uppercase();
+            let target_key = name_key(&name(path)?);
             self.db
                 .query_row(
                     "SELECT id,name_key,kind FROM nodes WHERE parent_id=?1 AND (name_key=?2 OR container_key=?2)",
@@ -297,7 +297,7 @@ impl Project {
                 .map_err(Into::into)
         };
         if matches!(op, "create" | "import" | "rename" | "move" | "attach") {
-            let target_key = name(&to)?.to_uppercase();
+            let target_key = name_key(&name(&to)?);
             if let Some((existing, slot, kind)) = indexed_target(&parent, &to)? {
                 let same_node = matches!(op, "rename" | "move")
                     && Some(existing.as_str()) == c["nodeId"].as_str()
@@ -507,7 +507,7 @@ impl Project {
         {
             self.db.query_row(
                 "SELECT id FROM nodes WHERE parent_id=? AND name_key=? AND kind!='directory'",
-                params![parent, name(dest)?.to_uppercase()],
+                params![parent, name_key(&name(dest)?)],
                 |row| row.get(0),
             ).optional()?
         } else {
@@ -518,6 +518,7 @@ impl Project {
         }
         let mut from_key = opened_key(&source_handle)?;
         let mut companion_key = companion_handle.as_ref().map(opened_key).transpose()?;
+        let before_move = (from_key.clone(), companion_key.clone());
         let mut log = json!({
             "op":op, "nodeId":nid, "parentId":parent, "to":plan.output["to"],
             "from":if creating{V::Null}else{plan.output["from"].clone()},
@@ -591,13 +592,16 @@ impl Project {
                     "UPDATE nodes SET parent_id=?1 WHERE parent_id=?2",
                     params![nid, directory],
                 )?;
+                if self.has_descriptions()? {
+                    t.execute("UPDATE directory_descriptions SET node_id=? WHERE node_id=?", params![nid,directory])?;
+                }
                 t.execute("DELETE FROM nodes WHERE id=?", [directory])?;
             } else {
                 if let Some(dir) = &plan.new_dir {
                     let n = name(dir)?;
                     t.execute(
                     "UPDATE nodes SET container=?,container_key=?,container_file_key=? WHERE id=?",
-                    params![n, n.to_uppercase(), key(dir)?, parent],
+                    params![n, name_key(&n), key(dir)?, parent],
                 )?;
                 }
                 if creating {
@@ -640,6 +644,22 @@ impl Project {
                     let old = self.get(&nid)?;
                     let n = name(dest)?;
                     let pair = plan.paired.as_ref().map(|(_, b)| name(b)).transpose()?;
+                    // A handle can report a different creation time after a
+                    // move on Windows. Only carry over a description that
+                    // matched this same open directory before the move.
+                    let directory_keys = if old["kind"] == "directory" {
+                        Some((&before_move.0, &from_key))
+                    } else {
+                        before_move.1.as_ref().zip(companion_key.as_ref())
+                    };
+                    if let Some((before, after)) = directory_keys.filter(|(a, b)| a != b) {
+                        if self.has_descriptions()? {
+                            t.execute(
+                                "UPDATE directory_descriptions SET directory_key=? WHERE node_id=? AND directory_key=?",
+                                params![after, nid, before],
+                            )?;
+                        }
+                    }
                     let mut order: i64 =
                         t.query_row("SELECT sort_key FROM nodes WHERE id=?", [&nid], |r| {
                             r.get(0)
@@ -666,7 +686,7 @@ impl Project {
                         }
                     }
                     t.execute("UPDATE nodes SET name=?,name_key=?,parent_id=?,sort_key=?,container=coalesce(?,container),container_key=coalesce(?,container_key),file_key=?,container_file_key=coalesce(?,container_file_key),version=version+1 WHERE id=?",
- params![n,n.to_uppercase(),parent,order,pair,pair.as_ref().map(|v|v.to_uppercase()),from_key,companion_key,nid])?;
+ params![n,name_key(&n),parent,order,pair,pair.as_deref().map(name_key),from_key,companion_key,nid])?;
                 }
             }
             bump(&t, &parent)?;
@@ -913,8 +933,12 @@ impl Project {
                 .map(|(id, _)| id.clone())
                 .collect::<VecDeque<_>>();
             let parents = pending.iter().cloned().collect::<HashMap<_, _>>();
+            let described = self.has_descriptions()?;
             let mut removed = 0;
             while let Some(id) = leaves.pop_front() {
+                if described {
+                    t.prepare_cached("DELETE FROM directory_descriptions WHERE node_id=?")?.execute([&id])?;
+                }
                 t.execute("DELETE FROM issues WHERE node_id=?", [&id])?;
                 t.execute("DELETE FROM nodes WHERE id=?", [&id])?;
                 removed += 1;
@@ -949,23 +973,7 @@ impl Project {
         Ok(parent)
     }
 }
-// Windows MoveFileW fails if destination already exists, including in a race after preview.
-fn move_new(a: &Path, b: &Path) -> R<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide = |p: &Path| {
-        p.as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>()
-    };
-    if unsafe {
-        windows_sys::Win32::Storage::FileSystem::MoveFileW(wide(a).as_ptr(), wide(b).as_ptr())
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
+use crate::platform::move_new;
 
 #[cfg(test)]
 mod tests {

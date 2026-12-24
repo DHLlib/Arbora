@@ -43,6 +43,7 @@ fn offline_window() {
     fs::write(folder.join("child.txt"), "child").unwrap();
     paths.push_back(source.clone());
     paths.push_back(folder.clone());
+    paths.push_back(source.clone()); // select the original again after reopening
     let watch_root = temp.path().join("watch-case");
     let watched = watch_root.join("已索引目录");
     fs::create_dir_all(&watched).unwrap();
@@ -295,6 +296,10 @@ fn offline_window() {
         "closedDeleteReopen",
         "retrySafety",
         "realNames",
+        "directoryDescription",
+        "searchPages",
+        "markdown",
+        "importConflict",
         "missingHistoryAlerts",
     ] {
         assert_eq!(
@@ -315,6 +320,8 @@ fn offline_window() {
         "keep"
     );
     assert_eq!(fs::read(target.join("待整理.txt")).unwrap(), b"staged");
+    assert_eq!(fs::read(target.join("待整理 (2).txt")).unwrap(), b"staged");
+    assert_eq!(fs::read_to_string(target.join("说明.md")).unwrap(), "# 文件说明");
     assert_eq!(fs::read(source).unwrap(), b"staged");
     assert_eq!(fs::read(folder.join("child.txt")).unwrap(), b"child");
     assert_eq!(
@@ -360,6 +367,12 @@ fn offline_window() {
             [], |r| r.get(0),
         ).unwrap();
         assert_eq!(preserved, 2);
+        let text: String = db.query_row(
+            "SELECT description FROM directory_descriptions d JOIN nodes n ON n.id=d.node_id
+             WHERE n.parent_id IS NULL AND n.file_key=d.directory_key",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(text,"项目用途");
         let ignored: i64 = db
             .query_row("SELECT count(*) FROM issues WHERE ignored=1", [], |r| {
                 r.get(0)

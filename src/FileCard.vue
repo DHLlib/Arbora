@@ -9,13 +9,11 @@ const emit = defineEmits<{close: []}>()
 const store = useMind()
 const loading = ref(false)
 const error = ref('')
-const text = ref('')
 const address = ref('')
 const imageUrl = ref('')
 let requestSequence = 0
 
 const extension = computed(() => props.node.name.match(/\.[^.]+$/)?.[0].toLowerCase() ?? '')
-const textPreview = computed(() => props.node.kind === 'text' && extension.value !== '.txt')
 // Mirror the native node_open allowlist for generic files.
 const canOpen = computed(() => props.node.kind !== 'file' || /\.(pdf|csv)$/.test(props.node.name))
 const typeName = computed(() => {
@@ -25,15 +23,13 @@ const typeName = computed(() => {
     case 'pptx': return 'PowerPoint 演示'
     case 'image': return '图片'
     case 'url': return '网址'
-    case 'text': return extension.value === '.md' ? 'Markdown 文本' : '文本'
     case 'directory': return '文件夹'
     default: return extension.value ? `${extension.value.slice(1).toUpperCase()} 文件` : '文件'
   }
 })
 const kindIcon = computed(() => {
   switch (props.node.kind) {
-    case 'docx':
-    case 'text': return FileText
+    case 'docx': return FileText
     case 'xlsx': return FileSpreadsheet
     case 'pptx': return Presentation
     case 'image': return ImageIcon
@@ -44,7 +40,7 @@ const kindIcon = computed(() => {
 const status = computed(() => {
   if (loading.value) return props.node.kind === 'image' ? '正在生成预览…' : '正在读取…'
   if (error.value) return '预览不可用'
-  return ['image', 'url', 'text'].includes(props.node.kind) ? `${typeName.value} · 只读预览` : typeName.value
+  return ['image', 'url'].includes(props.node.kind) ? `${typeName.value} · 只读预览` : typeName.value
 })
 
 function stateError() {
@@ -59,10 +55,9 @@ async function loadPreview() {
   const sequence = ++requestSequence
   loading.value = false
   error.value = stateError()
-  text.value = ''
   address.value = ''
   imageUrl.value = ''
-  if (error.value || (!textPreview.value && !['image', 'url'].includes(props.node.kind))) return
+  if (error.value || !['image', 'url'].includes(props.node.kind)) return
   loading.value = true
   try {
     if (props.node.kind === 'image') {
@@ -71,13 +66,8 @@ async function loadPreview() {
     } else {
       const data = await call('content_read', store.target(props.node.nodeId))
       if (sequence !== requestSequence) return
-      if (props.node.kind === 'url') {
-        if (data.content.kind !== 'url') throw Error('文件类型已改变')
-        address.value = data.content.url
-      } else {
-        if (data.content.kind !== 'text') throw Error('文件类型已改变')
-        text.value = data.content.text
-      }
+      if (data.content.kind !== 'url') throw Error('文件类型已改变')
+      address.value = data.content.url
     }
   } catch (e: any) {
     if (sequence === requestSequence) error.value = e?.message ?? '无法读取文件预览'
@@ -122,7 +112,6 @@ onUnmounted(() => { requestSequence++ })
     <div v-else-if="node.kind === 'image'" class="image-preview">
       <img v-if="imageUrl" :src="imageUrl" :alt="node.name" @error="imageError">
     </div>
-    <pre v-else-if="textPreview" class="text-preview" tabindex="0" aria-label="只读文本预览">{{ text }}</pre>
     <div v-else-if="node.kind === 'url'" class="url-preview" tabindex="0" aria-label="网址">{{ address }}</div>
     <div v-else class="file-summary">
       <component :is="kindIcon" class="summary-icon"/>
@@ -161,7 +150,7 @@ onUnmounted(() => { requestSequence++ })
   .preview-message button { color:var(--branch,var(--brand)); background:var(--soft); padding:5px 12px; }
   .image-preview { display:flex; flex:1; min-height:0; margin:0; padding:10px; box-sizing:border-box; }
   .image-preview img { display:block; width:100%; height:100%; min-height:0; object-fit:contain; margin:auto; }
-  .text-preview,.url-preview { flex:1; min-height:0; margin:0; padding:12px 16px; box-sizing:border-box; overflow:auto; overscroll-behavior:contain; color:var(--ink); background:transparent; font:13px/1.65 'Cascadia Mono','Microsoft YaHei UI',monospace; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
+  .url-preview { flex:1; min-height:0; margin:0; padding:12px 16px; box-sizing:border-box; overflow:auto; overscroll-behavior:contain; color:var(--ink); background:transparent; font:13px/1.65 'Cascadia Mono','Microsoft YaHei UI',monospace; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
   .url-preview { word-break:break-all; }
   .file-summary { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; padding:16px; text-align:center; }
   .summary-icon { width:34px; height:34px; color:var(--branch,var(--brand)); }
@@ -171,6 +160,6 @@ onUnmounted(() => { requestSequence++ })
   footer { gap:6px; min-height:36px; padding:6px 12px 7px 15px; box-sizing:border-box; border-top:1px solid var(--line); color:var(--muted); font-size:11px; }
   footer svg { width:13px; color:var(--branch,var(--brand)); }
   footer span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .preview-message,.image-preview,.text-preview,.url-preview,.file-summary,footer,header button { opacity:var(--detail,1); }
+  .preview-message,.image-preview,.url-preview,.file-summary,footer,header button { opacity:var(--detail,1); }
 }
 </style>

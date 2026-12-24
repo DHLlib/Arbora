@@ -107,7 +107,7 @@ export const useMind=defineStore('mind',()=>{
  if(j.state==='cancelled'){job.value=undefined;throw new Error('已取消任务')}
  if(j.state==='succeeded'){
    job.value=undefined
-   if(j.op==='trash')say(j.projectBin?'已移入项目回收站，可从顶部回收站按钮找回':'已移入 Windows 回收站')
+   if(j.op==='trash')say(j.projectBin?'已移入项目回收站，可从顶部回收站按钮找回':'已移入系统回收站')
    return j.resultNodeId
  }
  await new Promise(r=>setTimeout(r,160))

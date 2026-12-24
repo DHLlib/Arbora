@@ -5,9 +5,11 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
-    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 fn display_root(path: &str) -> String {
@@ -70,8 +72,23 @@ pub fn list(file: &Path) -> R<Value> {
     Ok(json!({"projects":rows.collect::<rusqlite::Result<Vec<_>>>()?}))
 }
 
-// Keep the validated index in place until the project session has opened it.
-pub fn resolve(file: &Path, recent_id: &str) -> R<(PathBuf, File)> {
+pub(crate) struct IndexPin {
+    file: File,
+    project_id: String,
+}
+
+impl IndexPin {
+    pub(crate) fn verify(&self, path: &Path, db: &Connection) -> R<()> {
+        // A Unix file descriptor keeps the inode alive, not its directory entry.
+        let actual: String = db.query_row("SELECT project_id FROM project", [], |row| row.get(0))?;
+        if actual != self.project_id || crate::disk::key(path)? != crate::disk::opened_key(&self.file)? {
+            return err("SOURCE_CHANGED", "目录中的索引已更换，请重新选择根目录");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn resolve(file: &Path, recent_id: &str) -> R<(PathBuf, IndexPin)> {
     let missing = || Fault("NOT_FOUND", "找不到该最近项目，请重新选择根目录".into());
     if !file.try_exists()? {
         return Err(missing());
@@ -89,15 +106,16 @@ pub fn resolve(file: &Path, recent_id: &str) -> R<(PathBuf, File)> {
     normal(&root)?;
     let index = root.join(".filemind");
     normal(&index)?;
+    #[cfg(windows)]
     let pin = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(&index)?;
-    let db = Connection::open_with_flags(&index, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    #[cfg(unix)]
+    let pin = crate::platform::open_read(&index)?;
+    let pin = IndexPin { file: pin, project_id: expected };
+    let db = crate::disk::open_index_file(&index, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     validate(&db)?;
-    let actual: String = db.query_row("SELECT project_id FROM project", [], |row| row.get(0))?;
-    if actual != expected {
-        return err("SOURCE_CHANGED", "目录中的索引已更换，请重新选择根目录");
-    }
+    pin.verify(&index, &db)?;
     Ok((root, pin))
 }

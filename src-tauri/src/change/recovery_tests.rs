@@ -335,6 +335,39 @@ fn fallback_checks_nested_changes_and_accepts_unchanged_bundle() {
 }
 
 #[test]
+fn recycling_a_described_branch_keeps_the_parent_description() {
+    let (case, p) = Case::new();
+    for (uid, text) in [(&p.rid, "根目录"), (&case.doc, "伴生目录")] {
+        let version = p.get(uid).unwrap()["version"].clone();
+        p.describe_directory(
+            uid,
+            &json!({"description":text,"expectedVersion":version,"confirmUpgrade":true}),
+        )
+        .unwrap();
+    }
+    let plan = p
+        .plan(&json!({"op":"trash","nodeId":case.doc}), None)
+        .unwrap();
+    let bin = case.temp.path().join("模拟回收站");
+    p.trash_with(&plan, &case.job, &mut |_, _, _| Ok(()), |stage| {
+        move_new(stage, &bin)
+    })
+    .unwrap();
+    drop(p);
+    let p = Project::open(&case.root, false).unwrap();
+    assert_eq!(p.directory_info(&p.rid).unwrap()["description"], "根目录");
+    let count: i64 =
+        p.db.query_row("SELECT count(*) FROM directory_descriptions", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(p.get(&case.doc).is_err());
+    assert!(bin.join("原件.txt.files/笔记.txt").is_file());
+    case.check(&p, None, 0);
+}
+
+#[test]
 fn recycle_succeeded_but_stage_or_commit_write_failed() {
     for fail in ["diskApplied", "committed"] {
         let (case, p) = Case::new();

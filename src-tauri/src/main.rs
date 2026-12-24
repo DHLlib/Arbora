@@ -1,13 +1,20 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod change;
 mod directory;
 mod disk;
-#[cfg(feature = "portable")]
+#[cfg_attr(windows, path = "platform/windows.rs")]
+#[cfg_attr(unix, path = "platform/unix.rs")]
+mod platform;
+#[cfg(all(windows, feature = "portable"))]
 mod portable;
 mod project;
 mod recent_projects;
+#[cfg(windows)]
 mod recycle_guard;
+#[cfg(windows)]
 mod root_picker;
+#[cfg(test)]
+mod platform_tests;
 mod scan;
 mod service;
 fn main() {

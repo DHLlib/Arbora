@@ -2,7 +2,16 @@ import type { Draft, IndexMode, Source } from '../contracts/v1/ipc'
 
 export type Point = { x: number; y: number }
 export type StagedSource = Point & { id: string; type: 'source'; source: Source; mode: IndexMode }
-export type TextDraft = Point & {id: string; type: 'draft'; kind: 'text'; title: string; text: string}
+export const textFormats = ['txt', 'md', 'csv', 'json'] as const
+export type TextFormat = typeof textFormats[number]
+export type TextDraft = Point & {id: string; type: 'draft'; kind: 'text'; title: string; text: string; format?: TextFormat}
+export function isTextFormat(value: unknown): value is TextFormat {
+  return textFormats.some(format => format === value)
+}
+export function textDraftStem(title: string, format: TextFormat = 'txt'): string {
+  const name = title.trim(), suffix = '.' + format
+  return name.toLowerCase().endsWith(suffix) ? name.slice(0, -suffix.length).trimEnd() : name
+}
 export type StagedDraft = TextDraft | (Point & { id: string; type: 'draft'; kind: Exclude<Draft['kind'],'text'> })
 export type Card = StagedSource | StagedDraft
 export function isTextDraft(card: Card): card is TextDraft {
@@ -39,9 +48,12 @@ export function restoreTextDrafts(raw: string | null): TextDraft[] {
   return data.map(d => {
     if (!d || !isTextDraft(d) || typeof d.id !== 'string' || !d.id || seen.has(d.id)
       || typeof d.title !== 'string' || typeof d.text !== 'string'
+      || (d.format !== undefined && !isTextFormat(d.format))
       || !Number.isFinite(d.x) || !Number.isFinite(d.y)) throw Error('暂存文本格式异常')
     seen.add(d.id)
-    return { id: d.id, type: 'draft', kind: 'text', title: d.title, text: d.text, x: d.x, y: d.y }
+    const draft: TextDraft = { id: d.id, type: 'draft', kind: 'text', title: d.title, text: d.text, x: d.x, y: d.y }
+    if (d.format !== undefined) draft.format = d.format
+    return draft
   })
 }
 export const cardWidth = 216

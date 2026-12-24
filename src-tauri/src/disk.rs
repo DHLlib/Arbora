@@ -1,20 +1,36 @@
 use serde_json::{json, Value as V};
 use std::{
-    ffi::OsString,
     fs::{self, File},
     io::{self, Read, Write},
-    os::windows::{
-        ffi::OsStringExt,
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
     path::{Path, PathBuf},
 };
-use windows_sys::Win32::{
-    Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-    Storage::FileSystem::*,
-    System::{Diagnostics::ToolHelp::*, Threading::*},
+pub(crate) use crate::platform::{
+    identity_handle, key, normal, opened_key, recycle, reject_running, safe, shell_path,
 };
+
+pub(crate) fn open_index_file(path: &Path, flags: rusqlite::OpenFlags) -> R<rusqlite::Connection> {
+    if !normal(path)?.is_file() {
+        return err("INDEX_INVALID", "索引必须是普通文件");
+    }
+    #[cfg(windows)]
+    let db = rusqlite::Connection::open_with_flags(path, flags)?;
+    #[cfg(unix)]
+    let db = {
+        // Resolve aliases such as /var on macOS, but never follow the index
+        // itself. Recheck the entry before allowing any migration or scan.
+        let expected = key(path)?;
+        let parent = fs::canonicalize(path.parent().ok_or_else(invalid)?)?;
+        let db = rusqlite::Connection::open_with_flags(
+            parent.join(path.file_name().ok_or_else(invalid)?),
+            flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        if key(path)? != expected {
+            return err("SOURCE_CHANGED", "打开时项目索引已更换");
+        }
+        db
+    };
+    Ok(db)
+}
 
 pub type R<T> = Result<T, Fault>;
 #[derive(Debug)]
@@ -33,12 +49,23 @@ pub fn invalid() -> Fault {
 impl From<io::Error> for Fault {
     fn from(e: io::Error) -> Self {
         Self(
+            #[cfg(windows)]
             match e.raw_os_error() {
                 Some(32 | 33) => "FILE_IN_USE",
                 Some(2 | 3) => "NOT_FOUND",
                 Some(5) => "ACCESS_DENIED",
                 Some(80 | 183) => "NAME_CONFLICT",
                 Some(112) => "DISK_FULL",
+                _ => "IO_ERROR",
+            },
+            #[cfg(unix)]
+            match e.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR) => "NOT_FOUND",
+                Some(libc::EACCES | libc::EPERM | libc::EROFS) => "ACCESS_DENIED",
+                Some(libc::EEXIST | libc::ENOTEMPTY) => "NAME_CONFLICT",
+                Some(libc::EBUSY | libc::ETXTBSY) => "FILE_IN_USE",
+                Some(libc::ENOSPC | libc::EDQUOT) => "DISK_FULL",
+                Some(libc::ELOOP) => "UNSAFE_LINK",
                 _ => "IO_ERROR",
             },
             e.to_string(),
@@ -129,64 +156,43 @@ pub fn office_owner_file(path: &Path) -> bool {
         .is_some_and(office_owner_name)
         && path.is_file()
 }
-pub fn safe(s: &str) -> R<()> {
-    let u = s.to_uppercase();
-    let stem = u.split('.').next().unwrap_or("").trim_end();
-    if s.is_empty()
-        || s.ends_with(['.', ' '])
-        || s.chars().any(|c| c < ' ' || r#"\/:*?"<>|"#.contains(c))
-        || u.starts_with(".FILEMIND")
-        || matches!(stem, "AUX" | "PRN" | "CON" | "NUL" | "CONIN$" | "CONOUT$")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.chars().count() == 4
-            && "0123456789¹²³".contains(stem.chars().last().unwrap()))
-    {
-        return err(
-            "INVALID_ARGUMENT",
-            "名称包含 Windows 保留字、路径或非法字符",
-        );
+pub(crate) fn name_key(value: &str) -> String {
+    #[cfg(windows)]
+    { value.to_uppercase() }
+    #[cfg(unix)]
+    { value.to_owned() }
+}
+
+// Reserve the namespace for writes, but suppress only known artifacts on reads.
+// In particular, an unsupported .filemind-notes must leave a coverage warning.
+pub(crate) fn internal_name(value: &str) -> bool {
+    if !value.get(..9).is_some_and(|s| s.eq_ignore_ascii_case(".filemind")) {
+        return false;
     }
-    Ok(())
-}
-pub fn normal(p: &Path) -> R<fs::Metadata> {
-    let m = fs::symlink_metadata(p)?;
-    if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return err("UNSAFE_LINK", "不能处理符号链接或目录联接");
-    }
-    Ok(m)
-}
-pub fn key(p: &Path) -> R<String> {
-    opened_key(&identity_handle(p)?)
-}
-pub(crate) fn identity_handle(p: &Path) -> R<File> {
-    normal(p)?;
-    Ok(File::options()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(p)?)
-}
-pub(crate) fn opened_key(f: &File) -> R<String> {
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return err("UNSAFE_LINK", "不能处理符号链接或目录联接");
-    }
-    Ok(handle_key(&info))
-}
-pub fn handle_key(info: &BY_HANDLE_FILE_INFORMATION) -> String {
-    format!(
-        "{:x}-{:08x}{:08x}-{:x}{:08x}",
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-        info.ftCreationTime.dwHighDateTime,
-        info.ftCreationTime.dwLowDateTime
-    )
+    #[cfg(windows)]
+    let folded = value.to_ascii_lowercase();
+    #[cfg(windows)]
+    let value = folded.as_str();
+    matches!(value, ".filemind" | ".filemind-journal" | ".filemind-wal" | ".filemind-shm"
+        | ".filemind.json" | ".filemind-recycle")
+        || value.strip_prefix(".filemind-stage-").is_some_and(|s| {
+            s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        || value.strip_prefix(".filemind-trash-").is_some_and(|s| {
+            s.len() == 36 && uuid::Uuid::parse_str(s).is_ok()
+        })
 }
 pub fn kind(p: &Path) -> &'static str {
     entry_kind(p, p.is_dir())
+}
+fn text_extension(format: &str) -> Option<&'static str> {
+    match format {
+        "txt" => Some(".txt"),
+        "md" => Some(".md"),
+        "csv" => Some(".csv"),
+        "json" => Some(".json"),
+        _ => None,
+    }
 }
 pub fn entry_kind(p: &Path, directory: bool) -> &'static str {
     if directory {
@@ -199,7 +205,7 @@ pub fn entry_kind(p: &Path, directory: bool) -> &'static str {
         .to_lowercase()
         .as_str()
     {
-        "txt" | "md" => "text",
+        ext if text_extension(ext).is_some() => "text",
         "url" => "url",
         "docx" => "docx",
         "xlsx" => "xlsx",
@@ -238,45 +244,59 @@ pub fn url(s: &str) -> R<String> {
     }
     Ok(u.into())
 }
+const TEXT_LIMIT: usize = 2 * 1024 * 1024;
+fn checked_text(value: &V) -> R<&str> {
+    let s = value.as_str().ok_or_else(invalid)?;
+    if s.len() > TEXT_LIMIT {
+        return err("UNSUPPORTED_CONTENT", "文件超过 2 MiB");
+    }
+    Ok(s)
+}
 pub fn bytes(c: &V) -> R<Vec<u8>> {
     match field(c, "kind")? {
         "url" => {
             Ok(format!("[InternetShortcut]\r\nURL={}\r\n", url(field(c, "url")?)?).into_bytes())
         }
-        "text" => {
-            let s = c["text"].as_str().ok_or_else(invalid)?;
-            if s.len() > 2097152 {
-                return err("UNSUPPORTED_CONTENT", "文件超过 2 MiB");
-            }
-            Ok(s.as_bytes().to_vec())
-        }
+        "text" => Ok(checked_text(&c["text"])?.as_bytes().to_vec()),
         _ => Err(invalid()),
     }
 }
-pub fn draft_text(d: &V) -> R<Option<&str>> {
+// Validate the same draft at preview and at staging, where the temporary
+// filename has no extension. Only a text draft can supply a format or body.
+pub fn draft_fields(d: &V) -> R<(&'static str, &str)> {
     let k = field(d, "kind")?;
-    let Some(value) = d.get("text") else {
-        return Ok(None);
-    };
-    if k != "text" {
+    if k == "text" {
+        let format = match d.get("format") {
+            None => "txt",
+            Some(value) => value.as_str().ok_or_else(invalid)?,
+        };
+        let ext = text_extension(format).ok_or_else(invalid)?;
+        let text = d.get("text").map(checked_text).transpose()?.unwrap_or("");
+        return Ok((ext, text));
+    }
+    if d.get("text").is_some() || d.get("format").is_some() {
         return Err(invalid());
     }
-    let s = value.as_str().ok_or_else(invalid)?;
-    if s.len() > 2097152 {
-        return err("UNSUPPORTED_CONTENT", "文件超过 2 MiB");
-    }
-    Ok(Some(s))
+    let ext = match k {
+        "directory" => "",
+        "url" => ".url",
+        "docx" => ".docx",
+        "xlsx" => ".xlsx",
+        "pptx" => ".pptx",
+        _ => return Err(invalid()),
+    };
+    Ok((ext, ""))
 }
 pub fn create(path: &Path, d: &V) -> R<()> {
     let k = field(d, "kind")?;
-    let text = draft_text(d)?;
+    let (_, text) = draft_fields(d)?;
     if k == "directory" {
         fs::create_dir(path)?;
         return Ok(());
     }
     let data = match k {
         "url" => bytes(d)?,
-        "text" => text.unwrap_or("").as_bytes().to_vec(),
+        "text" => text.as_bytes().to_vec(),
         "docx" => include_bytes!("../templates/empty.docx").to_vec(),
         "xlsx" => include_bytes!("../templates/empty.xlsx").to_vec(),
         "pptx" => include_bytes!("../templates/empty.pptx").to_vec(),
@@ -293,7 +313,7 @@ fn decode(p: &Path, data: &[u8], file_key: String) -> R<(V, bool, bool)> {
     if !matches!(k, "text" | "url") {
         return err("UNSUPPORTED_CONTENT", "请用系统应用打开");
     }
-    if data.len() > 2097152 {
+    if data.len() > TEXT_LIMIT {
         return err("UNSUPPORTED_CONTENT", "文件超过 2 MiB");
     }
     let mut hash = DefaultHasher::new();
@@ -320,10 +340,10 @@ pub fn read(p: &Path) -> R<(V, bool, bool)> {
     if !matches!(kind(p), "text" | "url") {
         return err("UNSUPPORTED_CONTENT", "请用系统应用打开");
     }
-    let file = File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+    let file = crate::platform::open_read(p)?;
     let file_key = opened_key(&file)?;
     let mut data = Vec::new();
-    file.take(2097153).read_to_end(&mut data)?;
+    file.take(TEXT_LIMIT as u64 + 1).read_to_end(&mut data)?;
     decode(p, &data, file_key)
 }
 fn save_repair(detail: &str, error: Fault) -> Fault {
@@ -367,12 +387,13 @@ pub fn save(p: &Path, d: &V) -> R<Saved> {
     }
     let mut data = if bom { vec![239, 187, 191] } else { Vec::new() };
     data.extend(bytes(&c)?);
+    // The original BOM and CRLF conversion count towards the on-disk limit.
+    if data.len() > TEXT_LIMIT {
+        return err("UNSUPPORTED_CONTENT", "文件超过 2 MiB");
+    }
     let mut t = tempfile::NamedTempFile::new_in(p.parent().ok_or_else(invalid)?)?;
     t.write_all(&data)?;
     t.as_file().sync_all()?;
-    if t.as_file().metadata()?.len() > 2097152 {
-        return err("UNSUPPORTED_CONTENT", "文件超过 2 MiB");
-    }
     if read(p)?.0 != old {
         return err("CONTENT_CHANGED", "保存前文件已改变");
     }
@@ -403,140 +424,4 @@ pub fn save(p: &Path, d: &V) -> R<Saved> {
         );
     }
     Ok(Saved { value, file_key })
-}
-// Query only executable paths. A protected system process may not be queryable.
-pub fn reject_running(source: &Path) -> R<()> {
-    let prefix = fs::canonicalize(source)?.to_string_lossy().to_uppercase();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error().into());
-        }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of_val(&e) as u32;
-        let mut ok = Process32FirstW(snap, &mut e);
-        if ok == 0 {
-            let error = io::Error::last_os_error();
-            CloseHandle(snap);
-            return Err(error.into());
-        }
-        let mut buf = vec![0u16; 32768];
-        while ok != 0 {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
-            if !h.is_null() {
-                let mut size = buf.len() as u32;
-                let result = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size);
-                CloseHandle(h);
-                if result != 0 {
-                    let path = PathBuf::from(OsString::from_wide(&buf[..size as usize]));
-                    let full = fs::canonicalize(&path)
-                        .unwrap_or_else(|_| PathBuf::from(format!(r"\\?\{}", path.display())));
-                    if Path::new(&full.to_string_lossy().to_uppercase())
-                        .starts_with(Path::new(&prefix))
-                    {
-                        CloseHandle(snap);
-                        return err(
-                            "RUNNING_APP",
-                            &format!("{} 正在运行，请关闭后重新导入", name(&path)?),
-                        );
-                    }
-                }
-            }
-            ok = Process32NextW(snap, &mut e);
-        }
-        let last = io::Error::last_os_error();
-        CloseHandle(snap);
-        if last.raw_os_error() != Some(18) {
-            return Err(last.into());
-        }
-    }
-    Ok(())
-}
-
-// The shell parser expects a DOS path, whereas fs::canonicalize returns
-// verbatim paths on Windows. Verify that conversion still names the same item.
-pub fn shell_path(path: &Path) -> R<PathBuf> {
-    use std::path::{Component, Prefix};
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return Err(invalid());
-    };
-    let mut converted = match prefix.kind() {
-        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:\\", drive as char)),
-        Prefix::Disk(_) if path.is_absolute() => return Ok(path.to_path_buf()),
-        _ => return err("TRASH_UNAVAILABLE", "此位置不支持本地回收站"),
-    };
-    converted.extend(path.components().skip(2));
-    if key(&converted)? != key(path)? {
-        return err("SOURCE_CHANGED", "回收站路径与原对象不一致");
-    }
-    Ok(converted)
-}
-pub fn recycle(path: &Path) -> R<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{
-        core::PCWSTR,
-        Win32::{
-            System::Com::{
-                CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL,
-                COINIT_APARTMENTTHREADED,
-            },
-            UI::Shell::{
-                FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
-                FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-            },
-        },
-    };
-    struct ComGuard;
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() }
-        }
-    }
-    let from = shell_path(path)?
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let failure = |error: windows::core::Error| {
-        Fault(
-            "TRASH_UNAVAILABLE",
-            format!("Windows 无法保证移入回收站，未允许永久删除：{error}"),
-        )
-    };
-    unsafe {
-        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if initialized.is_err() {
-            return err("TRASH_UNAVAILABLE", "无法初始化 Windows 回收站接口");
-        }
-        let _com = ComGuard;
-        let operation: IFileOperation =
-            CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(failure)?;
-        operation
-            .SetOperationFlags(
-                FOF_ALLOWUNDO
-                    | FOFX_RECYCLEONDELETE
-                    | FOF_NOCONFIRMATION
-                    | FOF_NOERRORUI
-                    | FOF_SILENT,
-            )
-            .map_err(failure)?;
-        let item = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(from.as_ptr()), None)
-            .map_err(failure)?;
-        let confirmed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sink: windows::Win32::UI::Shell::IFileOperationProgressSink =
-            crate::recycle_guard::RecycleGuard(confirmed.clone()).into();
-        operation.DeleteItem(&item, &sink).map_err(failure)?;
-        operation.PerformOperations().map_err(failure)?;
-        if operation
-            .GetAnyOperationsAborted()
-            .map_err(failure)?
-            .as_bool()
-        {
-            return err("TRASH_UNAVAILABLE", "回收操作已取消");
-        }
-        if !confirmed.load(std::sync::atomic::Ordering::Acquire) {
-            return err("TRASH_UNAVAILABLE", "Windows 未返回回收站中的对象");
-        }
-    }
-    Ok(())
 }

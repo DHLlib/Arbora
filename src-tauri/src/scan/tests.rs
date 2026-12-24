@@ -268,14 +268,15 @@ fn search_paths_distinguish_duplicate_names_across_pages_and_follow_disk_names()
         if request["cursor"].is_null() { break; }
     }
     paths.sort();
-    assert_eq!(paths, [r".\docs", r"Agent-Notice\docs", r"repo\docs"]);
+    let native = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    assert_eq!(paths, ["./docs", "Agent-Notice/docs", "repo/docs"].map(native));
     let query = json!({"query":"自定义名称","limit":10,"cursor":null});
     assert_eq!(p.page(&query, true).unwrap()["items"], json!([]));
     let query = json!({"query":"笔记.TXT","limit":10,"cursor":null});
-    assert_eq!(p.page(&query, true).unwrap()["items"][0]["relativePath"], r"repo\docs\笔记.txt");
+    assert_eq!(p.page(&query, true).unwrap()["items"][0]["relativePath"], native("repo/docs/笔记.txt"));
     fs::rename(p.root.join("repo"), p.root.join("新目录")).unwrap();
     complete(&p, Scan::changes(&p, &HashSet::from([p.root.clone()])).unwrap());
-    assert_eq!(p.page(&query, true).unwrap()["items"][0]["relativePath"], r"新目录\docs\笔记.txt");
+    assert_eq!(p.page(&query, true).unwrap()["items"][0]["relativePath"], native("新目录/docs/笔记.txt"));
     let children = p.page(&json!({"nodeId":p.rid,"cursor":null,"limit":100}), false).unwrap();
     assert!(children["items"][0].get("relativePath").is_none());
 }
@@ -402,7 +403,7 @@ fn missing_companion_hides_children_but_not_the_existing_document() {
     let request = json!({"nodeId":p.rid,"query":".txt","limit":100,"cursor":null});
     assert_eq!(p.page(&request, true).unwrap()["items"].as_array().unwrap().len(), 2);
     let child = p.page(&json!({"query":"child","limit":10,"cursor":null}), true).unwrap();
-    assert_eq!(child["items"][0]["relativePath"], r"notes\child.txt");
+    assert_eq!(child["items"][0]["relativePath"], ["notes", "child.txt"].join(std::path::MAIN_SEPARATOR_STR));
     fs::remove_dir_all(&companion).unwrap();
     complete(&p, Scan::changes(&p, &HashSet::from([p.root.clone()])).unwrap());
     assert_eq!(p.get(&p.rid).unwrap()["childCount"], 1);

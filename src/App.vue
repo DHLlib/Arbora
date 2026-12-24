@@ -7,71 +7,112 @@ import {
   MapPin, Plus, RefreshCw, Save, Search, Settings, Trash2, X, Info,
 } from 'lucide-vue-next'
 import MapCanvas from './MapCanvas.vue'
+import DirectoryDescription from './DirectoryDescription.vue'
+import { useNodeSearch } from './nodeSearch'
+import { importChange, importFailure, importTarget, plannedFolder, uniqueSources, type ImportProblem, type ImportTarget } from './importFlow'
+import './searchImport.scss'
 import { kinds } from './nodeKinds'
 import { call, native, useMind } from './store'
 import type {
   Appearance, Change, DocumentValue, Draft, IndexMode, NodeView, Page, Plan,
-  RecentProject, SearchResult, Source, Theme,
+  RecentProject, Source, Theme,
 } from '../contracts/v1/ipc'
 
 const store = useMind()
+const modifier = navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl'
+const windowTransparency = navigator.platform.startsWith('Win')
 const map = ref<InstanceType<typeof MapCanvas>>()
 const menu = ref<{node?: NodeView; x: number; y: number; anchor: {x: number; y: number}}>()
 const menuEl = ref<HTMLElement>()
 const searchInput = ref<HTMLInputElement>()
+const description = ref<InstanceType<typeof DirectoryDescription>>()
+const detailNode = ref<NodeView>()
+const descriptionBusy = computed(() => description.value?.dirty || description.value?.saving)
 const opening = ref(false)
+const closing = ref(false)
+const navigating = ref(false)
 const recentProjects = ref<RecentProject[]>([])
 const modal = ref<'details' | 'import' | 'rename' | 'attach' | 'confirm' | 'settings' | 'issues'>()
-const parent = ref<NodeView>()
 const plan = ref<Plan>()
 const unindexed = ref<string[]>([])
 const trashAck = ref(false)
 const allowProjectBin = ref(true)
-const connecting = ref('')
 const busy = ref(false)
+const syncing = ref('')
 const ignoringIssue = ref('')
-const conflict = ref<'fail' | 'keepBoth'>('fail')
-const importQueue = ref<Source[]>([])
+const batch = ref<{ target: ImportTarget; sources: Source[]; dropped: boolean }>()
+const importError = ref<ImportProblem>()
+const picking = ref(false)
 const importMode = ref<IndexMode>('full')
 const renameName = ref('')
 const renameConflict = ref<'fail' | 'keepBoth'>('fail')
 const attachCandidates = ref<NodeView[]>([])
 const attachDirectoryId = ref('')
 const query = ref('')
-const results = ref<SearchResult[]>([])
-const partial = ref(false)
-const searching = ref(false)
+const search = useNodeSearch(input => call('nodes_search', input))
+const { results, searching, page: searchPage, error: searchError, summary } = search
+const resultList = ref<HTMLElement>()
 const documentValue = ref<DocumentValue>()
 const textDraft = ref('')
 const urlDraft = ref('')
 const imageUrl = ref('')
-const selectionGone = computed(() => !!store.selectedId && store.selectedId !== store.selected?.nodeId)
+const selectionGone = computed(() => !!store.selectedId && store.selectedId !== store.selected?.nodeId ||
+  modal.value === 'details' && detailNode.value?.nodeId !== store.selected?.nodeId)
+const descriptionNode = computed<NodeView | undefined>(() => {
+  if (modal.value !== 'details') return
+  const node = store.selected
+  if (!selectionGone.value && node && (node.kind === 'directory' || node.container)) return node
+  // Keep the editor mounted if a refresh hid the original node or its companion.
+  const previous = detailNode.value
+  if (previous && (previous.kind === 'directory' || previous.container)) return { ...previous, state: 'missing' }
+})
 const contentLoading = ref(false)
 let contentSequence = 0
-let searchSequence = 0
 let recentSequence = 0
-let searchTimer = 0
 let unlistenClose: (() => void) | undefined
 
 const kindNames: Record<string, string> = {
   directory: '文件夹', text: '文本', docx: 'Word', xlsx: 'Excel',
   pptx: 'PPT', image: '图片', url: '网址', file: '文件',
 }
-const currentSource = computed(() => importQueue.value[0])
+const currentSource = computed(() => batch.value?.sources[0])
+const connecting = computed(() => busy.value && batch.value?.dropped ? currentSource.value?.sourceId ?? '' : '')
+const scanning = computed(() => !!syncing.value || store.indexing || store.job?.op === 'scan')
+const scope = computed(() => {
+  const node = store.selected
+  if (!node || selectionGone.value) return '原选中位置已不可见，请重新选择'
+  if (!node.parentId) return '整个项目的已收录分支'
+  if (node.indexMode === 'entryOnly') return `「${node.name}」本身，目录内容已排除`
+  return node.kind === 'directory' ? `「${node.name}」分支` : `「${node.name}」的所在目录（仅本层）`
+})
+const scanLabels = {
+  unscanned: '尚未覆盖，待扫描', scanning: '正在扫描', complete: '已扫描本层',
+  excluded: '仅登记目录，已排除目录内容', incomplete: '扫描未完成，请重新核对',
+}
+const stateLabels = { missing: '原位置缺失', inaccessible: '无法访问', conflict: '身份冲突' }
 const dirty = computed(() => {
   const content = documentValue.value?.content
   return content?.kind === 'text' ? content.text !== textDraft.value
     : content?.kind === 'url' ? content.url !== urlDraft.value : false
 })
 
+function canLeaveDetails() {
+  if (description.value?.saving) {
+    store.say('正在保存目录描述，请稍候')
+    return false
+  }
+  const drafts = [dirty.value && '正文', description.value?.dirty && '目录描述'].filter(Boolean)
+  return !drafts.length || window.confirm(`${drafts.join('和')}尚未保存，放弃修改吗？`)
+}
 function closeModal() {
-  if (busy.value) return
-  if (modal.value === 'details' && dirty.value && !window.confirm('正文修改尚未保存，放弃修改吗？')) return
+  if (busy.value || !canLeaveDetails()) return
   modal.value = undefined
-  importQueue.value = []
+  batch.value = undefined
   plan.value = undefined
 }
 function showChange(next: Change) {
+  if (busy.value || descriptionBusy.value || dirty.value) return
+  busy.value = true
   return store.guard(async () => {
     plan.value = await store.plan(next)
     unindexed.value = []
@@ -88,7 +129,7 @@ function showChange(next: Change) {
       } while (cursor)
     }
     modal.value = 'confirm'
-  })
+  }).finally(() => { busy.value = false })
 }
 async function openProject(recent?: RecentProject) {
   if (opening.value || store.project) return
@@ -115,9 +156,7 @@ watch(() => store.project?.sessionId, id => {
 }, { immediate: true })
 async function showMenu(node: NodeView | undefined, x: number, y: number) {
   if (modal.value || map.value?.editing) return
-  results.value = []
-  query.value = ''
-  searchSequence++
+  cancelSearch()
   if (node) store.selectedId = node.nodeId
   menu.value = { node, x, y, anchor: { x, y } }
   await nextTick()
@@ -146,51 +185,110 @@ function addFromMenu(kind: Draft['kind']) {
   map.value?.stageDraft(kind, location.anchor)
 }
 function details(node: NodeView) {
+  if (busy.value || !canLeaveDetails()) return
   menu.value = undefined
+  detailNode.value = node
   store.selectedId = node.nodeId
   modal.value = 'details'
   void loadContent(node)
 }
-async function beginImport(sources: Source[], target?: NodeView) {
-  if (!sources.length || !store.project) return
-  parent.value = target ?? store.selected ?? store.project.root
-  importQueue.value = [...sources]
-  importMode.value = 'full'
-  conflict.value = 'fail'
-  modal.value = 'import'
+function resolveTarget(id: string) {
+  if (!store.project || store.project.readOnly) throw Error('请先打开可写项目')
+  return importTarget(id, store.project.root, store.children)
+}
+async function chooseImport(kind: 'file' | 'folder') {
+  if (busy.value || picking.value || navigating.value || closing.value || modal.value || !store.project) return
+  const session = store.session.sessionId
+  const parentId = store.selectedId
+  picking.value = true
+  try {
+    if (map.value && !await map.value.prepareNavigate()) return
+    if (session !== store.session.sessionId) return
+    const target = resolveTarget(parentId)
+    const { sources } = await call('sources_pick', { kind, multiple: true })
+    if (!sources.length || session !== store.session.sessionId) return
+    batch.value = { target, sources: uniqueSources(sources), dropped: false }
+    importMode.value = 'full'
+    importError.value = undefined
+    modal.value = 'import'
+  } catch (error) { store.report(error) }
+  finally { picking.value = false }
 }
 async function connectSource(node: NodeView, source: Source, indexMode: IndexMode) {
-  if (busy.value || modal.value || connecting.value) return
-  const session = store.session.sessionId
-  connecting.value = source.sourceId
+  if (busy.value || picking.value || navigating.value || closing.value || modal.value) {
+    return store.say('请先完成当前操作，再连接暂存卡片')
+  }
   try {
-    const copy = await store.plan({
-      op: 'import', parentId: node.nodeId, sourceId: source.sourceId, indexMode, conflict: 'fail',
-    })
-    if (session !== store.session.sessionId) return
-    const result = await store.commit(copy)
-    if (session !== store.session.sessionId) return
-    const remaining = map.value?.removeSource(source.sourceId)
-    await nextTick()
-    if (result && !remaining) map.value?.focus(result.nodeId)
-  } catch (e: any) {
-    if (e?.code === 'NAME_CONFLICT') store.say('目标已有同名项，未覆盖。请换一个节点或使用工具栏导入并保留两者')
-    else store.report(e)
-  } finally { connecting.value = '' }
+    batch.value = { target: resolveTarget(node.nodeId), sources: [source], dropped: true }
+    importMode.value = indexMode
+    importError.value = undefined
+    await submitImport()
+  } catch (error) { store.report(error) }
 }
-async function chooseImport(kind: 'file' | 'folder' = 'file') {
-  await store.guard(async () => {
-    const { sources } = await call('sources_pick', { kind, multiple: true })
-    await beginImport(sources)
-  })
+watch([currentSource, busy], ([source, working], _, cleanup) => {
+  if (!source || working || importError.value?.kind === 'uncertain') return
+  const timer = window.setTimeout(() => {
+    importError.value = { kind: 'expired', message: '来源已过期，请重新选择或拖入。' }
+  }, Math.max(0, Date.parse(source.expiresAt) - Date.now()))
+  cleanup(() => window.clearTimeout(timer))
+})
+function advanceImport() {
+  const current = batch.value
+  if (!current) return
+  const source = current.sources.shift()
+  const remaining = current.dropped && source && importError.value?.kind !== 'uncertain'
+    ? map.value?.removeSource(source.sourceId) : 0
+  importError.value = undefined
+  if (!current.sources.length) {
+    batch.value = undefined
+    modal.value = undefined
+  }
+  return remaining
 }
 async function submitImport() {
+  const current = batch.value
   const source = currentSource.value
-  if (!source || !parent.value) return
-  await commitPlan({
-    op: 'import', parentId: parent.value.nodeId, sourceId: source.sourceId,
-    indexMode: source.kind === 'file' ? 'full' : importMode.value, conflict: conflict.value,
-  })
+  if (!current || !source || busy.value || importError.value?.kind === 'uncertain' || importError.value?.kind === 'expired') return
+  const sessionId = store.session.sessionId
+  const target = current.target
+  const conflict = importError.value?.kind === 'conflict' ? 'keepBoth' : 'fail'
+  busy.value = true
+  let submitted = false
+  try {
+    const live = resolveTarget(target.parentId)
+    if (live.folder !== target.folder || live.createCompanion !== target.createCompanion || live.name !== target.name) {
+      throw Error('导入目标已改变，请取消并重新选择目标')
+    }
+    const copy = await store.plan(importChange(target, source, importMode.value, conflict))
+    if (sessionId !== store.session.sessionId) return
+    const folder = plannedFolder(target, copy)
+    submitted = true
+    const job = await call('change_commit', { sessionId, planId: copy.planId })
+    if (sessionId !== store.session.sessionId) return
+    const result = await store.wait(job.jobId)
+    if (sessionId !== store.session.sessionId) return
+
+    // Retire the source before any fallible view refresh. Never replay a completed copy.
+    target.folder = folder
+    target.createCompanion = false
+    const remaining = advanceImport()
+    try {
+      const visible = result ? await store.locate(result) : undefined
+      await nextTick()
+      if (sessionId !== store.session.sessionId) return
+      if (visible && !remaining) await map.value?.focus(visible)
+      if (!result || visible !== result) throw Error('暂时无法定位新副本')
+      store.say(`已复制到 ${copy.to}`)
+    } catch (error: any) {
+      await store.guard(store.reload)
+      store.say(`已复制到 ${copy.to}。刷新失败，请核对位置，勿重复导入。\n${error?.message ?? ''}`)
+    }
+  } catch (error) {
+    if (sessionId !== store.session.sessionId) return
+    importError.value = importFailure(error, submitted)
+    if (importError.value.kind === 'uncertain' && current.dropped) map.value?.removeSource(source.sourceId)
+    modal.value = 'import'
+  } finally { busy.value = false }
 }
 async function commitPlan(change?: Change) {
   if (busy.value) return
@@ -199,20 +297,15 @@ async function commitPlan(change?: Change) {
     const action = change ? await store.plan(change) : plan.value
     if (!action) return
     await store.commit(action,allowProjectBin.value)
-    const completedImport = importQueue.value.length > 0 && action.op === 'import'
-    if (completedImport) map.value?.removeSource(importQueue.value.shift()!.sourceId)
     modal.value = undefined
     plan.value = undefined
     await nextTick()
     if (store.selectedId) map.value?.focus(store.selectedId)
-    if (completedImport && importQueue.value.length) {
-      conflict.value = 'fail'
-      modal.value = 'import'
-    }
   } catch (error) { store.report(error) }
   finally { busy.value = false }
 }
 function rename(node?: NodeView) {
+  if (busy.value || descriptionBusy.value || dirty.value) return
   const target = node ?? store.selected
   if (!target?.parentId) return
   store.selectedId = target.nodeId
@@ -232,7 +325,8 @@ async function submitRename() {
 }
 async function openAttach() {
   const node = store.selected
-  if (!node?.parentId) return
+  if (!node?.parentId || busy.value || descriptionBusy.value || dirty.value) return
+  busy.value = true
   await store.guard(async () => {
     const items: NodeView[] = []
     let cursor: string | null = null
@@ -246,7 +340,7 @@ async function openAttach() {
     attachCandidates.value = items.filter(item => item.kind === 'directory' && item.state === 'ok')
     attachDirectoryId.value = attachCandidates.value[0]?.nodeId ?? ''
     modal.value = 'attach'
-  })
+  }).finally(() => { busy.value = false })
 }
 function submitAttach() {
   if (!store.selected || !attachDirectoryId.value) return
@@ -271,7 +365,7 @@ async function openProjectBin() {
 }
 async function clearLegacyTitle() {
   const node = store.selected
-  if (node?.titleMode !== 'custom' || selectionGone.value || dirty.value || busy.value) return
+  if (node?.titleMode !== 'custom' || selectionGone.value || dirty.value || descriptionBusy.value || busy.value) return
   if (!window.confirm(`清除「${node.name}」的旧标题吗？清除后无法恢复，请先复制需要保留的文字。磁盘名称不会改变。`)) return
   busy.value = true
   try {
@@ -310,10 +404,11 @@ async function loadContent(node?: NodeView) {
 async function saveContent() {
   const node = store.selected
   const value = documentValue.value
-  if (!node || !value || !dirty.value || selectionGone.value) return
+  if (!node || !value || !dirty.value || selectionGone.value || busy.value || descriptionBusy.value) return
   const content = value.content.kind === 'text'
     ? { kind: 'text' as const, text: textDraft.value }
     : { kind: 'url' as const, url: urlDraft.value }
+  busy.value = true
   await store.guard(async () => {
     const result = await call('content_write', {
       ...store.target(node.nodeId), expectedVersion: node.version,
@@ -322,7 +417,7 @@ async function saveContent() {
     documentValue.value = { content: result.content, contentVersion: result.contentVersion }
     await store.reload()
     store.say('已保存到磁盘')
-  })
+  }).finally(() => { busy.value = false })
 }
 async function openSelected(action: 'open' | 'reveal') {
   const node = store.selected
@@ -335,40 +430,41 @@ async function moveNode(node: NodeView, destination: NodeView) {
     beforeId: null, conflict: 'fail',
   })
 }
-async function search() {
-  const sequence = ++searchSequence
-  if (!query.value.trim() || !store.project) { results.value = []; searching.value = false; return }
-  searching.value = true
-  await store.guard(async () => {
-    const page = await call('nodes_search', {
-      ...store.session, query: query.value.trim(), cursor: null, limit: 100,
-    })
-    if (sequence !== searchSequence) return
-    results.value = page.items
-    partial.value = page.partial
-  })
-  if (sequence === searchSequence) searching.value = false
-}
-function queueSearch() {
-  searchSequence++
-  window.clearTimeout(searchTimer)
-  searchTimer = window.setTimeout(() => void search(), 180)
-}
-async function locate(node: NodeView) {
-  results.value = []
+function cancelSearch(refocus = false) {
   query.value = ''
-  searchSequence++
-  searching.value = false
-  await locateIssue(node.nodeId)
+  if (refocus) searchInput.value?.focus()
 }
-async function locateIssue(nodeId: string) {
-  modal.value = undefined
-  await store.guard(async () => {
+async function loadMore(event: MouseEvent) {
+  if (searching.value) return
+  const count = results.value.length
+  const button = event.currentTarget
+  const keyboard = document.activeElement === button
+  await search.read(true)
+  await nextTick()
+  if (!resultList.value || searchError.value) return
+  const first = resultList.value.querySelectorAll('button')[count]
+  if (keyboard && (document.activeElement === button || document.activeElement === document.body)) {
+    if (first) first.focus()
+    else searchInput.value?.focus()
+  }
+}
+async function locate(nodeId: string, fromSearch = false) {
+  if (navigating.value || closing.value || picking.value || busy.value) return
+  const session = store.session.sessionId
+  const originalQuery = query.value
+  navigating.value = true
+  try {
+    if (map.value && !await map.value.prepareNavigate()) return
+    if (session !== store.session.sessionId || (fromSearch && originalQuery !== query.value)) return
+    if (fromSearch) cancelSearch()
+    else modal.value = undefined
     const visible = await store.locate(nodeId)
     await nextTick()
-    map.value?.focus(visible)
+    if (session !== store.session.sessionId) return
+    await map.value?.focus(visible)
     if (visible !== nodeId) store.say('原位置已缺失，已定位到上级节点')
-  })
+  } catch (error) { store.report(error) }
+  finally { navigating.value = false }
 }
 async function ignoreIssue(issueId: string) {
   if (ignoringIssue.value || !store.project) return
@@ -384,14 +480,31 @@ async function ignoreIssue(issueId: string) {
   }
 }
 async function sync() {
-  const node = store.selected ?? store.project?.root
-  if (!node) return
-  await store.guard(async () => {
+  const node = store.selected
+  if (!node || selectionGone.value || scanning.value || store.job) return
+  const session = store.session.sessionId
+  syncing.value = scope.value
+  try {
     const job = await call('sync_scan', store.target(node.nodeId))
+    if (session !== store.session.sessionId) return
     await store.wait(job.jobId)
+    if (session !== store.session.sessionId) return
     await store.reload()
-    store.say(store.selected?.state==='ok'?'已与磁盘核对':'该节点仍有异常，请查看核对问题')
-  })
+    if (!store.project || session !== store.session.sessionId) return
+    const count = store.project.issueCount
+    const { node: updated } = await call('node_get', store.target(node.nodeId))
+    if (session !== store.session.sessionId) return
+    const status = updated.state !== 'ok' ? stateLabels[updated.state] :
+      updated.kind !== 'directory' || updated.scan === 'complete' ? '已核对' : scanLabels[updated.scan]
+    store.say(`${syncing.value} · ${status}${count ? `。项目仍有 ${count} 条告警` : ''}`)
+  } catch (error) {
+    if (session === store.session.sessionId) {
+      store.report(error)
+      await store.guard(store.reload)
+    }
+  } finally {
+    if (session === store.session.sessionId) syncing.value = ''
+  }
 }
 async function setAppearance(theme: Theme, backgroundOpacity = store.appearance.backgroundOpacity) {
   const old: Appearance = { ...store.appearance }
@@ -403,17 +516,16 @@ async function setAppearance(theme: Theme, backgroundOpacity = store.appearance.
   })
 }
 async function closeProject() {
-  if (map.value && !map.value.prepareClose()) return
-  if (dirty.value && !window.confirm('当前编辑尚未保存，仍要关闭项目吗？')) return
-  await store.guard(async () => {
+  if (busy.value || picking.value || closing.value || navigating.value || !canLeaveDetails()) return
+  closing.value = true
+  try {
+    if (map.value && !await map.value.prepareCloseAsync()) return
     await store.close()
-    query.value = ''
-    searchSequence++
-    searching.value = false
-    window.clearTimeout(searchTimer)
+    modal.value = undefined
+    batch.value = undefined
     documentValue.value = undefined
-    results.value = []
-  })
+  } catch (error) { store.report(error) }
+  finally { closing.value = false }
 }
 function cancelJob() {
   if (store.job) void store.guard(() => call('job_cancel', {
@@ -421,37 +533,49 @@ function cancelJob() {
   }))
 }
 function keydown(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229 || map.value?.editing) return
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (!modal.value && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+    event.preventDefault()
+    searchInput.value?.focus()
+    return
+  }
+  if (map.value?.editing && !modal.value) return
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
-    event.preventDefault(); void saveContent()
+    event.preventDefault()
+    if (busy.value || description.value?.saving || selectionGone.value) return
+    if (description.value?.dirty) void description.value.save()
+    else void saveContent()
   }
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
-    event.preventDefault(); searchInput.value?.focus()
+  if (event.key === 'Escape') {
+    menu.value = undefined
+    if (modal.value) closeModal()
+    else if (query.value) cancelSearch(true)
   }
-  if (event.key === 'Escape') { menu.value = undefined; results.value = []; closeModal() }
 }
 watch(modal, (next, previous) => {
   if (previous === 'details' && next !== 'details') {
+    detailNode.value = undefined
     contentSequence++
     documentValue.value = undefined
     imageUrl.value = ''
   }
 })
-watch(() => store.project?.revision, (next, previous) => {
-  if (next !== previous && query.value.trim()) queueSearch()
+watch(query, value => search.start(store.session.sessionId, value), { flush: 'sync' })
+watch(() => store.project?.sessionId, () => {
+  cancelSearch()
+  syncing.value = ''
 })
+watch(() => store.project?.revision, () => search.refresh())
 watch(() => store.selected?.version, () => {
   if (modal.value === 'details' && !selectionGone.value && store.selected && !dirty.value) void loadContent(store.selected)
 })
 watch(selectionGone, gone => {
   if (gone) menu.value = undefined
 })
-watch(() => store.job?.op, (next, previous) => {
-  if (previous === 'scan' && !next && query.value && partial.value) queueSearch()
-})
+watch(scanning, () => search.refresh())
 watch(() => store.appearance, value => {
   document.documentElement.dataset.theme = value.theme
-  document.documentElement.style.setProperty('--background-opacity', String(value.backgroundOpacity))
+  document.documentElement.style.setProperty('--background-opacity', String(windowTransparency ? value.backgroundOpacity : 1))
 }, { deep: true, immediate: true })
 onMounted(() => {
   window.addEventListener('keydown', keydown)
@@ -460,10 +584,10 @@ onMounted(() => {
   window.addEventListener('blur', dismissMenu)
   window.addEventListener('resize', dismissMenu)
   if (native) void getCurrentWindow().onCloseRequested(event => {
-    if (map.value?.saving || (store.job && store.job.op !== 'scan')) {
+    if (busy.value || map.value?.saving || (store.job && store.job.op !== 'scan')) {
       event.preventDefault()
       store.say('文件任务仍在执行，请等待完成或先取消任务')
-    } else if ((map.value && !map.value.prepareClose()) || (dirty.value && !window.confirm('当前编辑尚未保存，仍要退出吗？'))) {
+    } else if (!canLeaveDetails() || (map.value && !map.value.prepareClose())) {
       event.preventDefault()
     }
   }).then(unlisten => { unlistenClose = unlisten })
@@ -471,6 +595,7 @@ onMounted(() => {
     menu.value = undefined
     if (!store.project || !map.value) return store.say('请先打开项目，再把文件拖到画布上')
     if (!sources.length) return store.say('无法读取拖入的来源，请检查文件和访问权限')
+    if (batch.value || picking.value) return store.say('请先处理当前导入，再拖入新来源')
     map.value.stage(sources, position)
   })
 })
@@ -480,45 +605,59 @@ onUnmounted(() => {
   window.removeEventListener('wheel', dismissMenu, true)
   window.removeEventListener('blur', dismissMenu)
   window.removeEventListener('resize', dismissMenu)
-  window.clearTimeout(searchTimer)
+  search.cancel()
   unlistenClose?.()
 })
 </script>
 
 <template>
   <main class="app-shell">
-    <header class="topbar" :inert="map?.editing">
-      <button class="brand" title="返回导图" @click="map?.fit()">
+    <header class="topbar" :inert="!!modal || busy || picking || closing">
+      <button class="brand" title="返回导图" :disabled="map?.editing" @click="map?.fit()">
         <span class="brand-mark"><i/><i/><i/></span>
         <span>FileMind</span>
       </button>
       <template v-if="store.project">
         <button class="home-link" title="关闭当前项目并返回首页" @click="closeProject"><ArrowLeft :size="15"/>返回首页</button>
         <div class="project-path"><FolderOpen :size="15"/><span :title="store.project.root.name">{{ store.project.root.name }}</span></div>
-        <div class="search-box">
+        <div class="search-box" @keydown.esc.stop="!$event.isComposing && cancelSearch(true)">
           <Search :size="16"/>
-          <input ref="searchInput" v-model="query" placeholder="搜索节点" @input="queueSearch" @focus="query && search()">
+          <input ref="searchInput" v-model="query" placeholder="搜索节点" aria-label="搜索节点"
+            @keydown.down.prevent="resultList?.querySelector('button')?.focus()">
           <LoaderCircle v-if="searching" class="spin" :size="15"/>
-          <kbd v-else>Ctrl F</kbd>
-          <div v-if="results.length || (query && !searching)" class="search-results">
-            <button v-for="node in results" :key="node.nodeId" :title="node.relativePath" @click="locate(node)">
-              <FileText v-if="node.kind === 'text'"/><Folder v-else-if="node.kind === 'directory'"/><File v-else/>
-              <span><b>{{ node.name }}</b><small>{{ node.relativePath }}</small></span><ChevronRight/>
-            </button>
-            <p v-if="!results.length">没有匹配的已索引节点</p>
-            <small v-if="partial" class="partial">部分目录尚未索引，结果可能不完整</small>
+          <button v-if="query" class="search-cancel" aria-label="取消搜索" title="取消搜索 (Esc)" @click="cancelSearch(true)"><X/></button>
+          <kbd v-else>{{ modifier }} F</kbd>
+          <div v-if="query.trim()" class="search-results" :aria-busy="searching">
+            <div class="search-summary" role="status">
+              <span v-if="searchPage" class="search-count">{{ searchPage.nextCursor ? '已加载' : '共' }} {{ results.length }} 条{{ searchPage.nextCursor ? '，还有更多' : '' }}</span>
+              <span v-if="searching">{{ searchPage ? '正在更新…' : '正在搜索…' }}</span>
+              <small v-if="summary" class="partial">{{ summary }}</small>
+            </div>
+            <div v-if="results.length" ref="resultList" class="search-list">
+              <button v-for="node in results" :key="node.nodeId" :title="node.relativePath" @click="locate(node.nodeId, true)">
+                <FileText v-if="node.kind === 'text'"/><Folder v-else-if="node.kind === 'directory'"/><File v-else/>
+                <span><b>{{ node.name }}</b><small>{{ node.relativePath }}</small></span><ChevronRight/>
+              </button>
+            </div>
+            <p v-else-if="!searching && !searchError">已收录的节点中没有匹配项</p>
+            <template v-if="searchError">
+              <p role="alert">{{ searchError }}{{ results.length ? '。上次结果可能已过期' : '' }}</p>
+              <button class="search-retry" @mousedown.prevent @click="search.read()">刷新结果</button>
+            </template>
+            <button v-else-if="searchPage?.nextCursor" class="search-more" :aria-disabled="searching" @mousedown.prevent @click="loadMore">继续加载</button>
           </div>
         </div>
         <nav class="top-actions">
           <button title="选择文件导入" @click="chooseImport('file')"><Import/></button>
           <button title="选择文件夹导入" @click="chooseImport('folder')"><FolderPlus/></button>
-          <button title="与磁盘核对" @click="sync"><RefreshCw/></button>
-          <button title="打开项目回收站" @click="openProjectBin"><Trash2/></button>
-          <button class="issue-button" :title="store.project.issueCount ? '核对问题' : '目录核对正常'" @click="modal='issues'">
+          <button class="sync-button" :title="scanning ? '正在与磁盘核对' : '与磁盘核对 · '+scope" :disabled="map?.editing || scanning || !!store.job || selectionGone" @click="sync"><RefreshCw :class="{spin:scanning}"/></button>
+          <button title="打开项目回收站" :disabled="map?.editing" @click="openProjectBin"><Trash2/></button>
+          <button class="issue-button" :disabled="map?.editing" :title="store.project.issueCount ? '核对问题' : scanning ? '正在核对' : '暂无待处理告警'" @click="modal='issues'">
             <template v-if="store.project.issueCount"><AlertTriangle/><em>{{ store.project.issueCount }}</em></template>
+            <LoaderCircle v-else-if="scanning" class="spin"/>
             <Check v-else/>
           </button>
-          <button title="外观设置" @click="modal='settings'"><Settings/></button>
+          <button title="外观设置" :disabled="map?.editing" @click="modal='settings'"><Settings/></button>
 
         </nav>
       </template>
@@ -546,7 +685,7 @@ onUnmounted(() => {
       </section>
     </section>
 
-    <section v-else class="workspace" :aria-busy="store.indexing">
+    <section v-else class="workspace" :aria-busy="scanning" :inert="!!modal || busy">
       <div class="map-wrap">
         <div class="map-heading">
           <div><span class="live-dot"/>思维导图</div>
@@ -575,14 +714,14 @@ onUnmounted(() => {
       </template>
     </div>
     <div v-if="store.job" class="job-card">
-      <LoaderCircle class="spin"/><div><b>{{ store.job.op==='scan'?'正在核对目录':'正在应用文件变更' }}</b><span>已处理 {{ store.job.processed }} 项<template v-if="store.job.total"> / {{ store.job.total }}</template></span></div>
-      <button v-if="store.job.state!=='committing'" @click="cancelJob">取消</button>
+      <LoaderCircle class="spin"/><div><b>{{ store.job.state==='cancelling'?'正在取消':store.job.op==='scan'?'正在核对'+(syncing || '目录'):'正在应用文件变更' }}</b><span>已处理 {{ store.job.processed }} 项<template v-if="store.job.total"> / {{ store.job.total }}</template></span></div>
+      <button v-if="store.job.state!=='committing' && store.job.state!=='cancelling'" @click="cancelJob">取消</button>
     </div>
-    <Transition name="toast"><div v-if="store.toast" class="toast"><Check/>{{ store.toast }}</div></Transition>
+    <Transition name="toast"><div v-if="store.toast" class="toast" role="status"><Info/>{{ store.toast }}</div></Transition>
 
     <div v-if="modal" class="modal-backdrop" @mousedown.self="closeModal">
       <section class="modal" role="dialog" aria-modal="true">
-        <button class="modal-close" :disabled="busy" @click="closeModal"><X/></button>
+        <button class="modal-close" aria-label="关闭" :disabled="busy || description?.saving" @click="closeModal"><X/></button>
         <template v-if="selectionGone && (modal==='details' || modal==='rename' || modal==='attach')">
           <h2>原位置已找不到此文件或目录</h2>
           <p class="modal-subtitle">导图已更新。请检查文件是否已被移走或删除。</p>
@@ -597,50 +736,62 @@ onUnmounted(() => {
           </div>
           <div class="file-meta">
             <h2 class="detail-name">{{ store.selected.name }}</h2>
-            <button v-if="store.selected.parentId" class="secondary rename-button" :disabled="dirty || busy" title="重命名磁盘对象" @click="rename()"><Pencil/>重命名</button>
+            <button v-if="store.selected.parentId" class="secondary rename-button" :disabled="dirty || busy || descriptionBusy" title="重命名磁盘对象" @click="rename()"><Pencil/>重命名</button>
           </div>
           <div v-if="store.selected.titleMode==='custom'" class="legacy-title">
             <span>旧标题</span>
             <span class="legacy-title-value">{{ store.selected.title }}</span>
-            <button class="text-button clear-legacy-title" :disabled="dirty || busy" @click="clearLegacyTitle">清除旧标题</button>
+            <button class="text-button clear-legacy-title" :disabled="dirty || busy || descriptionBusy" @click="clearLegacyTitle">清除旧标题</button>
           </div>
           <div v-if="store.selected.container" class="companion-note"><Folder/>子节点保存在 <b>{{ store.selected.container }}</b></div>
-          <button v-else-if="store.selected.parentId && store.selected.kind!=='directory'" class="text-button attach-link" :disabled="dirty" @click="openAttach"><Folder/>关联已有目录作为伴生目录</button>
+          <button v-else-if="store.selected.parentId && store.selected.kind!=='directory'" class="text-button attach-link" :disabled="dirty || busy || descriptionBusy" @click="openAttach"><Folder/>关联已有目录作为伴生目录</button>
           <template v-if="store.selected.parentId && store.selected.kind==='directory'">
             <label class="field-label" for="node-index-mode">索引方式</label>
-            <select id="node-index-mode" class="index-select" :value="store.selected.indexMode" @change="changeIndexMode">
+            <select id="node-index-mode" class="index-select" :disabled="busy || descriptionBusy" :value="store.selected.indexMode" @change="changeIndexMode">
               <option value="full">完整索引</option><option value="lazy">按需索引</option><option value="entryOnly">仅登记目录</option>
             </select>
           </template>
 
+          <p v-if="store.selected.kind==='directory' || store.selected.container" class="queue-note">{{ scanLabels[store.selected.scan] }}</p>
           <div v-if="contentLoading" class="content-empty"><LoaderCircle class="spin"/><span>正在读取内容</span></div>
           <template v-else-if="documentValue">
             <div class="editor-heading"><span>{{ documentValue.content.kind==='url'?'链接地址':'正文' }}</span><i v-if="dirty">未保存</i></div>
-            <textarea v-if="documentValue.content.kind==='text'" v-model="textDraft" class="text-editor" spellcheck="false" placeholder="开始记录…"/>
-            <input v-else v-model="urlDraft" class="url-editor" type="url" placeholder="https://example.com">
-            <button class="primary save-button" :disabled="!dirty" @click="saveContent"><Save/>保存修改 <kbd>Ctrl S</kbd></button>
+            <textarea v-if="documentValue.content.kind==='text'" v-model="textDraft" :readonly="busy || descriptionBusy" class="text-editor" spellcheck="false" placeholder="开始记录…"/>
+            <input v-else v-model="urlDraft" :readonly="busy || descriptionBusy" class="url-editor" type="url" placeholder="https://example.com">
+            <button class="primary save-button" :disabled="!dirty || busy || descriptionBusy" @click="saveContent"><Save/>保存修改 <kbd>{{ modifier }} S</kbd></button>
           </template>
           <figure v-else-if="imageUrl" class="image-preview"><img :src="imageUrl" :alt="store.selected.name"></figure>
           <div class="detail-actions">
             <button class="secondary" @click="openSelected('reveal')"><MapPin/>定位文件</button>
             <button v-if="store.selected.kind==='directory'" class="secondary" @click="openSelected('open')"><FolderOpen/>打开文件夹</button>
           </div>
-          <div v-if="store.selected.state!=='ok'" class="state-warning"><AlertTriangle/>此节点与磁盘状态不一致，请先与磁盘核对。</div>
+          <div v-if="store.selected.state!=='ok'" class="state-warning"><AlertTriangle/>{{ stateLabels[store.selected.state] }}，请先与磁盘核对。</div>
         </template>
 
-        <template v-else-if="modal==='import' && currentSource">
-          <span class="modal-icon"><Import/></span><p class="eyebrow">COPY INTO YOUR MAP</p><h2>导入到「{{ parent?.name }}」</h2>
-          <div class="source-card"><Folder v-if="currentSource.kind==='directory'"/><File v-else/><div><b>{{ currentSource.name }}</b><span>{{ currentSource.displayPath }}</span></div></div>
-          <div class="notice">复制到此项目，保留原文件。</div>
+        <template v-else-if="modal==='import' && currentSource && batch">
+          <span class="modal-icon"><Import/></span>
+          <p class="eyebrow">复制导入 · 剩余 {{ batch.sources.length }} 项</p>
+          <h2>导入到「{{ batch.target.name }}」</h2>
+          <p class="modal-subtitle import-target">项目根目录{{ batch.target.folder ? ' / ' + batch.target.folder : '' }}{{ batch.target.createCompanion ? '（将在此创建伴生目录）' : '' }}</p>
+          <div class="source-card"><Folder v-if="currentSource.kind==='directory'"/><File v-else/><div><b>{{ currentSource.name }}</b><span :title="currentSource.displayPath">{{ currentSource.displayPath }}</span></div></div>
           <template v-if="currentSource.kind==='directory'">
             <label class="field-label" for="index-mode">目录索引方式</label>
-            <select id="index-mode" v-model="importMode" class="modal-input">
+            <select id="index-mode" v-model="importMode" :disabled="busy" class="modal-input">
               <option value="full">完整索引</option><option value="lazy">按需索引</option><option value="entryOnly">仅登记目录</option>
             </select>
+            <p v-if="importMode!=='full'" class="queue-note">复制整个目录。{{ importMode==='entryOnly' ? '仅登记目录，内部文件不参与搜索。' : '按需扫描，未覆盖的内容暂不参与搜索。' }}</p>
           </template>
-          <p v-if="importQueue.length>1" class="queue-note">本次还有 {{ importQueue.length }} 个顶层项目，将逐项核对。</p>
-          <label class="check-line"><input v-model="conflict" type="checkbox" true-value="keepBoth" false-value="fail" :disabled="busy">遇到同名项时，为副本自动改名</label>
-          <button class="primary modal-primary" :disabled="busy" @click="submitImport">确认复制</button>
+          <div v-if="importError" :class="['notice','import-warning','import-'+importError.kind]" role="alert">{{ importError.message }}</div>
+          <p class="queue-note">保留原件，不覆盖同名项。{{ batch.dropped && importError?.kind!=='uncertain' ? '取消后可将暂存卡片连接到其他节点。' : '' }}</p>
+          <div class="import-actions">
+            <button v-if="busy && store.job?.op==='import'" class="secondary import-cancel-job" :disabled="store.job.state==='committing' || store.job.state==='cancelling'" @click="cancelJob">取消复制</button>
+            <button v-else class="secondary import-cancel" :disabled="busy" @click="closeModal">{{ batch.sources.length>1 ? '取消剩余导入' : importError?.kind==='uncertain' ? '关闭' : '取消' }}</button>
+            <button v-if="batch.sources.length>1 || importError?.kind!=='uncertain'" class="secondary import-skip" :disabled="busy" @click="advanceImport">{{ batch.dropped ? '跳过并移出暂存' : '跳过' }}</button>
+            <button v-if="importError?.kind!=='expired' && importError?.kind!=='uncertain'" class="primary modal-primary import-copy"
+              :class="{'import-keep-both':importError?.kind==='conflict'}" :disabled="busy" @click="submitImport">
+              <LoaderCircle v-if="busy" class="spin"/>{{ busy ? '正在导入…' : importError?.kind==='conflict' ? '保留两者' : '确认复制' }}
+            </button>
+          </div>
         </template>
 
         <template v-else-if="modal==='rename' && store.selected">
@@ -662,7 +813,7 @@ onUnmounted(() => {
           <template v-if="plan.op==='trash'">
             <div v-if="unindexed.length" class="unindexed-list"><p>以下 {{ unindexed.length }} 个真实项目尚未收录，也会一起移入回收站：</p><code v-for="path in unindexed" :key="path">{{ path }}</code></div>
             <label v-if="unindexed.length" class="check-line danger-check"><input v-model="trashAck" type="checkbox">我已核对以上完整清单</label>
-            <div v-else class="notice">已核对整棵分支，没有发现未收录项目。优先移入 Windows 回收站。</div>
+            <div v-else class="notice">已核对整棵分支，没有发现未收录项目。优先移入系统回收站。</div>
             <label class="check-line"><input v-model="allowProjectBin" :disabled="busy" type="checkbox">系统回收站不可用时，移入项目回收站（.filemind-recycle）</label>
           </template>
           <div v-if="plan.warnings.length" class="warning-list"><p v-for="warning in plan.warnings" :key="warning"><AlertTriangle/>{{ warning }}</p></div>
@@ -683,23 +834,32 @@ onUnmounted(() => {
           <p class="eyebrow">APPEARANCE</p><h2>外观设置</h2>
           <label class="field-label">系统配色</label>
           <div class="theme-grid"><button v-for="theme in (['system','light','dark','forest'] as Theme[])" :key="theme" :class="['theme-'+theme,{selected:store.appearance.theme===theme}]" @click="setAppearance(theme)"><i/><span>{{ {system:'跟随系统',light:'明亮',dark:'深色',forest:'森林'}[theme] }}</span><Check v-if="store.appearance.theme===theme"/></button></div>
-          <label class="field-label" for="opacity">背景不透明度 <b>{{ Math.round(store.appearance.backgroundOpacity*100) }}%</b></label>
-          <input id="opacity" class="opacity-range" type="range" min="0.55" max="1" step="0.05" :value="store.appearance.backgroundOpacity" @change="setAppearance(store.appearance.theme,Number(($event.target as HTMLInputElement).value))">
+          <template v-if="windowTransparency">
+            <label class="field-label" for="opacity">背景不透明度 <b>{{ Math.round(store.appearance.backgroundOpacity*100) }}%</b></label>
+            <input id="opacity" class="opacity-range" type="range" min="0.55" max="1" step="0.05" :value="store.appearance.backgroundOpacity" @change="setAppearance(store.appearance.theme,Number(($event.target as HTMLInputElement).value))">
+          </template>
         </template>
 
         <template v-else-if="modal==='issues'">
           <p class="eyebrow">DISK RECONCILIATION</p><h2>目录核对</h2>
-          <p class="modal-subtitle">忽略仅隐藏已确认的告警。</p>
-          <div v-if="!store.issues.length" class="content-empty"><Check/><p>目前没有发现需要处理的问题。</p></div>
+          <p class="modal-subtitle">{{ selectionGone ? scope : '核对范围为'+scope }}。告警来自整个项目，忽略只会关闭提醒。</p>
+          <div v-if="scanning" class="notice" role="status">正在核对{{ syncing || '目录' }}，告警可能继续变化。</div>
+          <div v-else-if="store.project?.issueCount !== store.issues.length" class="notice">告警清单正在更新。</div>
+          <div v-else-if="!store.issues.length" class="content-empty"><Check/><p>暂无待处理告警。未扫描和已排除的内容不在核对结果中。</p></div>
           <div v-for="issue in store.issues" :key="issue.issueId" class="issue-row">
             <AlertTriangle/><div><b>{{ issue.message }}</b><span>{{ issue.paths.join('、') || issue.nodeId || '项目索引' }}</span></div>
             <div class="issue-actions">
-              <button v-if="issue.nodeId" :disabled="!!ignoringIssue" @click="locateIssue(issue.nodeId)">{{ issue.reason==='missing' && issue.part==='self' ? '查看上级' : '查看' }}</button>
+              <button v-if="issue.nodeId" :disabled="!!ignoringIssue || navigating" @click="locate(issue.nodeId)">{{ issue.reason==='missing' && issue.part==='self' ? '查看上级' : '查看' }}</button>
               <button class="issue-ignore" :disabled="!!ignoringIssue" @click="ignoreIssue(issue.issueId)"><LoaderCircle v-if="ignoringIssue===issue.issueId" class="spin"/>{{ ignoringIssue===issue.issueId ? '处理中' : '忽略告警' }}</button>
             </div>
           </div>
-          <button class="secondary modal-primary" @click="modal=undefined;sync()"><RefreshCw/>重新核对当前分支</button>
+          <button class="secondary modal-primary" :disabled="scanning || !!store.job || selectionGone || !!ignoringIssue" @click="modal=undefined;sync()"><RefreshCw/>重新核对当前分支</button>
         </template>
+        <div v-if="descriptionNode" class="detail-description" :inert="busy || dirty">
+          <DirectoryDescription ref="description" :node="descriptionNode"/>
+        </div>
+        <p v-if="descriptionNode && description?.dirty && descriptionNode.state!=='ok'" class="queue-note">目录状态异常，请先复制未保存的描述。</p>
+        <p v-else-if="descriptionNode && (dirty || descriptionBusy)" class="queue-note">请先保存{{ dirty ? '正文' : '目录描述' }}再进行其他编辑。</p>
       </section>
     </div>
   </main>

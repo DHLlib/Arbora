@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {placeCards,cardHeight,cardWidth,defaultDraftTitle,httpUrl,restoreTextDrafts} from '../src/staging.ts'
+import {placeCards,cardHeight,cardWidth,defaultDraftTitle,httpUrl,restoreTextDrafts,textDraftStem,textFormats} from '../src/staging.ts'
 
 test('staged defaults and http urls support direct creation without naming first',()=>{
   assert.equal(defaultDraftTitle('directory'),'新建文件夹')
@@ -21,6 +21,27 @@ test('local drafts restore only text and valid coordinates, never source grants'
   assert.throws(()=>restoreTextDrafts(JSON.stringify([draft,draft])))
   assert.throws(()=>restoreTextDrafts(JSON.stringify([{...draft,x:null}])))
   assert.throws(()=>restoreTextDrafts(JSON.stringify([{...draft,type:'source'}])))
+})
+
+test('text drafts restore format and raw body, rejecting invalid format values',()=>{
+  assert.deepEqual(textFormats,['txt','md','csv','json'])
+  const drafts=textFormats.map(format=>({
+    id:format,type:'draft',kind:'text',format,title:'版本.1',text:'未完成 {,\r\n第二行\n',x:0,y:3,
+  }))
+  assert.deepEqual(restoreTextDrafts(JSON.stringify(drafts)),drafts)
+  for(const format of [null,0,false,{},['csv'],'','JSON','.md','md ','exe','../txt']){
+    assert.throws(()=>restoreTextDrafts(JSON.stringify([{...drafts[0],format}])),/暂存文本格式异常/)
+  }
+})
+
+test('text file names accept a matching suffix once and keep other dots',()=>{
+  assert.equal(textDraftStem('  我的文件.TxT  '),'我的文件')
+  for(const format of textFormats){
+    assert.equal(textDraftStem('  v1.2.'+format.toUpperCase()+'  ',format),'v1.2')
+    assert.equal(textDraftStem('.'+format,format),'')
+    assert.equal(textDraftStem('归档.v1',format),'归档.v1')
+    assert.equal(textDraftStem('归档.'+format+'.'+format,format),'归档.'+format)
+  }
 })
 
 test('preserves a free drop point and avoids nodes and earlier drops',()=>{
