@@ -547,7 +547,9 @@ function openAt(e:MouseEvent){
  const p=local(e),box=hit(p.x,p.y)
  if(!box||Math.hypot(world(p).x-box.x-box.w,world(p).y-box.y)<=13)return
  store.selectedId=box.node.nodeId
- emit('open',box.node)
+ if(box.node.childCount!==0&&box.node.indexMode!=='entryOnly'){
+   void store.guard(()=>store.toggle(box.node))
+ }else emit('open',box.node)
 }
 function local(e:MouseEvent){
  const rect=canvas.value!.getBoundingClientRect()
@@ -769,22 +771,21 @@ defineExpose({fit,focus,stage,stageDraft,removeSource:removeCard,beginCreate,edi
  :data-kind="card.type==='draft'?card.kind:undefined"
  :class="{snap:line?.target===card.id, expired:card.type==='source' && expired(card.source)}"
  :style="{left:x+'px',top:y+'px',width:cardWidth+'px',height:cardHeight+'px'}"
- :title="card.type==='source'?card.source.displayPath:'从父节点拉线到此处新建'" @pointerdown="down($event,card)" @wheel.prevent="wheel" @contextmenu.prevent>
+ :title="card.type==='source'?card.source.displayPath:'连接后创建'" @pointerdown="down($event,card)" @wheel.prevent="wheel" @contextmenu.prevent>
  <span class="pending-icon"><component v-if="card.type==='draft'" :is="kindFor(card.kind).icon"/><Folder v-else-if="card.source.kind==='directory'"/><File v-else/></span>
-  <div v-if="isTextDraft(card)"><b>{{card.title||'未命名文本'}}</b><small>{{creatingCards.has(card.id)?'正在创建…':card.text || '单击编辑 · 连线即创建'}}</small></div>
-  <div v-else-if="card.type==='draft'"><b>{{defaultDraftTitle(card.kind)}}</b><small v-if="creatingCards.has(card.id)">正在创建…</small><small v-else>{{card.kind==='url'?'连线后输入网址 · Enter 创建':'连线即创建 · 冲突时再修改'}}</small></div>
+  <div v-if="isTextDraft(card)"><b>{{card.title||'未命名文本'}}</b><small>{{creatingCards.has(card.id)?'正在创建…':card.text || '单击编辑'}}</small></div>
+  <div v-else-if="card.type==='draft'"><b>{{defaultDraftTitle(card.kind)}}</b><small v-if="creatingCards.has(card.id)">正在创建…</small><small v-else>{{card.kind==='url'?'待填写网址':'待创建'}}</small></div>
  <div v-else><b>{{ card.source.name }}</b>
   <small v-if="card.id===connecting">正在复制…</small>
   <small v-else-if="expired(card.source)">已过期 · 请重新拖入</small>
   <select v-else-if="card.source.kind==='directory'" v-model="card.mode" aria-label="导入索引方式" @pointerdown.stop>
    <option value="full">完整索引</option><option value="lazy">按需索引</option><option value="entryOnly">仅登记目录</option>
   </select>
-  <small v-else>暂存 · 连线即复制</small>
+  <small v-else>暂存</small>
  </div>
   <button :disabled="card.id===connecting||creatingCards.has(card.id)" title="移出暂存" aria-label="移出暂存" @pointerdown.stop @click="dismissCard(card)"><X/></button>
 </div>
-<button v-if="cards.length" class="pending-count float" title="依次定位暂存项，文本草稿保存在本机" @click="locateCard"><LocateFixed/>暂存 {{ cards.length }}</button>
- <div class="canvas-hint">{{note?.node?'Ctrl + S 保存 · 点击空白处保存并收起 · Esc 暂存修改':note?.parent?(busy?'正在创建到「'+note.parent.title+'」…':'修改后按 Ctrl + Enter 重试 · Esc 收起草稿'):note?'编辑标题和正文 · 从父节点右侧圆点连到此卡即创建':linkedDraft?(urlOnly?'输入网址后按 Enter 创建 · Esc 返回暂存':'修改后按 Enter 创建 · Esc 返回暂存'):editing?'点击空白处或按 Enter 创建 · Esc 取消':cards.length?'从父节点右侧圆点连到暂存卡即创建或复制':'从新父节点右侧圆点连到要移动的节点 · 空白处右键暂存新建项' }}</div>
+<button v-if="cards.length" class="pending-count float" title="定位暂存项" @click="locateCard"><LocateFixed/>暂存 {{ cards.length }}</button>
 <div class="zoom float"><button title="缩小" @click="zoom(1/1.2)"><Minus/></button><span>{{Math.round(scale*100)}}%</span><button title="放大" @click="zoom(1.2)"><Plus/></button><i/><button title="适合画布" @click="fit"><Scan/></button></div>
 <button v-if="store.selected && store.more[store.selected.nodeId]" class="next float" @click="store.guard(()=>store.page(store.selectedId,true))">加载更多子节点 <ChevronRight/></button>
 </template>

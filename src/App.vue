@@ -516,7 +516,7 @@ onUnmounted(() => {
         <div class="project-path"><FolderOpen :size="15"/><span>{{ store.project.root.title }}</span></div>
         <div class="search-box">
           <Search :size="16"/>
-          <input ref="searchInput" v-model="query" placeholder="搜索已索引的节点" @input="queueSearch" @focus="query && search()">
+          <input ref="searchInput" v-model="query" placeholder="搜索节点" @input="queueSearch" @focus="query && search()">
           <LoaderCircle v-if="searching" class="spin" :size="15"/>
           <kbd v-else>Ctrl F</kbd>
           <div v-if="results.length || (query && !searching)" class="search-results">
@@ -548,16 +548,13 @@ onUnmounted(() => {
         <span class="art-root"><Folder/></span><i class="line one"/><i class="line two"/><i class="line three"/>
         <span class="art-node n1"><FileText/></span><span class="art-node n2"><Image/></span><span class="art-node n3"><Link2/></span>
       </div>
-      <p class="eyebrow">YOUR FILES, IN CONTEXT</p>
-      <h1>让文件各就其位，<br>也让思路清晰可见。</h1>
-      <p class="welcome-copy">把一个真实文件夹变成思维导图。资料仍保留在本地，节点关系与文件位置始终对应。</p>
+      <h1>让文件各就其位</h1>
       <button class="primary open-root" :disabled="opening" @click="openProject()">
         <LoaderCircle v-if="opening" class="spin"/><FolderOpen v-else/>选择根文件夹
       </button>
-      <small>Windows 离线版 · 文件不会被上传</small>
       <section class="recent-projects" aria-labelledby="recent-title">
         <h2 id="recent-title">已打开列表</h2>
-        <p v-if="!recentProjects.length">打开过的文件夹会显示在这里。</p>
+        <p v-if="!recentProjects.length">暂无记录</p>
         <ul v-else>
           <li v-for="project in recentProjects" :key="project.recentId">
             <button class="recent-project" :disabled="opening" :title="project.displayRoot" @click="openProject(project)">
@@ -589,9 +586,9 @@ onUnmounted(() => {
       </button>
       <template v-if="menu.node">
       <hr>
-      <button role="menuitem" class="node-details" @click="details(menu.node)"><Info/>节点详情与编辑</button>
-      <button role="menuitem" @click="menu=undefined;openSelected('reveal')"><MapPin/>在资源管理器中定位</button>
-      <button v-if="menu.node.parentId" role="menuitem" @click="menu=undefined;rename()"><FilePlus2/>重命名文件或目录</button>
+      <button role="menuitem" class="node-details" @click="details(menu.node)"><Info/>节点详情</button>
+      <button role="menuitem" @click="menu=undefined;openSelected('reveal')"><MapPin/>定位文件</button>
+      <button v-if="menu.node.parentId" role="menuitem" @click="menu=undefined;rename()"><FilePlus2/>重命名</button>
       <button v-if="menu.node.parentId" role="menuitem" class="menu-trash" @click="menu=undefined;requestTrash()"><Trash2/>移入回收站</button>
       </template>
     </div>
@@ -650,11 +647,11 @@ onUnmounted(() => {
         <template v-else-if="modal==='import' && currentSource">
           <span class="modal-icon"><Import/></span><p class="eyebrow">COPY INTO YOUR MAP</p><h2>导入到「{{ parent?.title }}」</h2>
           <div class="source-card"><Folder v-if="currentSource.kind==='directory'"/><File v-else/><div><b>{{ currentSource.name }}</b><span>{{ currentSource.displayPath }}</span></div></div>
-          <div class="notice">导入会复制来源，不会移动或删除原文件。运行中的应用文件夹会被直接拒绝。</div>
+          <div class="notice">复制到此项目，保留原文件。</div>
           <template v-if="currentSource.kind==='directory'">
             <label class="field-label" for="index-mode">目录索引方式</label>
             <select id="index-mode" v-model="importMode" class="modal-input">
-              <option value="full">完整索引 · 自动建立整棵分支</option><option value="lazy">按需索引 · 展开时读取下一层</option><option value="entryOnly">仅登记目录 · 不读取内部条目</option>
+              <option value="full">完整索引</option><option value="lazy">按需索引</option><option value="entryOnly">仅登记目录</option>
             </select>
           </template>
           <p v-if="importQueue.length>1" class="queue-note">本次还有 {{ importQueue.length }} 个顶层项目，将逐项核对。</p>
@@ -664,7 +661,7 @@ onUnmounted(() => {
 
         <template v-else-if="modal==='rename' && store.selected">
           <p class="eyebrow">RENAME ON DISK</p><h2>重命名磁盘对象</h2>
-          <p class="modal-subtitle">导图自定义标题会保留。文件需要保留原扩展名。</p>
+          <p class="modal-subtitle">保留原扩展名。</p>
           <label class="field-label" for="rename-name">新名称</label><input id="rename-name" v-model="renameName" class="modal-input" autofocus :disabled="busy" @keydown.enter="!$event.isComposing && submitRename()">
           <label class="check-line"><input v-model="renameConflict" type="checkbox" true-value="keepBoth" false-value="fail" :disabled="busy">遇到同名项时，自动追加编号</label>
           <button class="primary modal-primary" :disabled="busy || !renameName.trim()" @click="submitRename">确认重命名</button>
@@ -691,7 +688,7 @@ onUnmounted(() => {
 
         <template v-else-if="modal==='attach' && store.selected">
           <span class="modal-icon"><Folder/></span><p class="eyebrow">ATTACH A COMPANION</p><h2>关联已有目录</h2>
-          <p class="modal-subtitle">将同级普通目录关联给「{{ store.selected.title }}」。磁盘文件保持原位，原目录节点的子项会转移到该文件下。</p>
+          <p class="modal-subtitle">关联同级目录并保留子节点关系。</p>
           <label class="field-label">普通目录</label>
           <select v-model="attachDirectoryId" class="modal-input"><option v-for="node in attachCandidates" :key="node.nodeId" :value="node.nodeId">{{ node.name }} · {{ node.childCount??'?' }} 个子项</option></select>
           <div v-if="!attachCandidates.length" class="notice">当前同级没有可关联的普通目录。请先创建或导入目录。</div>
@@ -704,12 +701,11 @@ onUnmounted(() => {
           <div class="theme-grid"><button v-for="theme in (['system','light','dark','forest'] as Theme[])" :key="theme" :class="['theme-'+theme,{selected:store.appearance.theme===theme}]" @click="setAppearance(theme)"><i/><span>{{ {system:'跟随系统',light:'明亮',dark:'深色',forest:'森林'}[theme] }}</span><Check v-if="store.appearance.theme===theme"/></button></div>
           <label class="field-label" for="opacity">背景不透明度 <b>{{ Math.round(store.appearance.backgroundOpacity*100) }}%</b></label>
           <input id="opacity" class="opacity-range" type="range" min="0.55" max="1" step="0.05" :value="store.appearance.backgroundOpacity" @change="setAppearance(store.appearance.theme,Number(($event.target as HTMLInputElement).value))">
-          <p class="setting-note">只调整窗口背景，文字和控件保持清晰。</p>
         </template>
 
         <template v-else-if="modal==='issues'">
           <p class="eyebrow">DISK RECONCILIATION</p><h2>目录核对</h2>
-          <p class="modal-subtitle">忽略只会从待处理列表和计数中移除已确认的告警，不会修改磁盘文件或节点关系；文件恢复后再次缺失会重新提醒。</p>
+          <p class="modal-subtitle">忽略仅隐藏已确认的告警。</p>
           <div v-if="!store.issues.length" class="content-empty"><Check/><p>目前没有发现需要处理的问题。</p></div>
           <div v-for="issue in store.issues" :key="issue.issueId" class="issue-row">
             <AlertTriangle/><div><b>{{ issue.message }}</b><span>{{ issue.paths.join('、') || issue.nodeId || '项目索引' }}</span></div>

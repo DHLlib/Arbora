@@ -82,6 +82,19 @@
       const b = el.getBoundingClientRect()
       return {clientX:b.left+b.width/2,clientY:b.top+b.height/2}
     }
+    const doubleClick = name => {
+      const point = labels.get(name)
+      for (let i = 0; i < 2; i++) {
+        pointer('pointerdown',point)
+        pointer('pointerup',point)
+      }
+      query('canvas').dispatchEvent(new MouseEvent('dblclick',{...point,button:0,bubbles:true}))
+    }
+    doubleClick('canvas-test')
+    await until(() => visibleLabels.has('canvas-test') && !visibleLabels.has('parent'), 'double click collapses node body')
+    doubleClick('canvas-test')
+    await until(() => visibleLabels.has('canvas-test') && visibleLabels.has('parent'), 'double click expands node body')
+    result.doubleClickToggle=true
     await invoke('test_drop')
     await until(() => document.querySelectorAll('.pending-card').length===2, 'two staged sources')
     if (query('.modal') || !(await invoke('test_untouched'))) throw Error('drop changed project')
@@ -347,8 +360,7 @@
         nodeRow(s,'外部在线删.txt')?.state==='missing' && nodeRow(s,'外部新建.txt')?.state==='ok'
     }, 'reopen reconciles closed-session deletion')
     await until(() => visibleLabels.has('watch-case') && visiblePorts.has('已索引目录'), 'reopened directory port')
-    pointer('pointerdown',visiblePorts.get('已索引目录'))
-    pointer('pointerup',visiblePorts.get('已索引目录'))
+    doubleClick('已索引目录')
     await until(() => visibleLabels.has('外部保留') && visibleLabels.has('外部新建'), 'reopened surviving children')
     if (query('.search-box input').value!=='外部') setSearch('外部')
     await untilAsync(async () => {

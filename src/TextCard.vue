@@ -43,7 +43,7 @@ const status = computed(() => {
   if (file.value) return dirty.value ? '未保存' : '已保存'
   if (props.localStatus === 'error') return '无法暂存到本机'
   if (props.localStatus === 'saving') return '暂存中…'
-  return props.parent ? '创建到「' + props.parent.title + '」' : '已暂存 · 从父节点拉线到这里'
+  return props.parent ? '创建到「' + props.parent.title + '」' : '已暂存'
 })
 const count = computed(() => text.value.length)
 let disposed = false
@@ -203,7 +203,7 @@ defineExpose({save, minimize, dirty, saving, hotkey})
       <button v-if="node" title="用系统程序打开" :disabled="saving" @click="systemOpen"><ExternalLink/></button>
       <button :disabled="saving" :title="dirty?'暂存修改并收起 (Esc)':'收起 (Esc)'" aria-label="收起文本卡片" @click="minimize"><Minus/></button>
     </header>
-    <textarea v-model="text" ref="body" aria-label="正文" placeholder="在这里输入正文…" :disabled="!canEdit" spellcheck="false"/>
+    <textarea v-model="text" ref="body" aria-label="正文" placeholder="正文…" :disabled="!canEdit" spellcheck="false"/>
     <div v-if="error" class="note-error" role="alert"><AlertCircle/>{{ error }}</div>
     <footer>
       <span class="note-status" :title="status">

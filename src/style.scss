@@ -76,7 +76,6 @@ kbd { font: 10px "Segoe UI", sans-serif; padding: 2px 5px; border: 1px solid var
 .welcome-art .line.one { transform: rotate(-24deg); width: 135px; }.welcome-art .line.two { transform: rotate(24deg); width: 119px; }.welcome-art .line.three { width: 66px; }
 .eyebrow { color: var(--brand); letter-spacing: 2.2px; font-size: 10px; font-weight: 750; margin: 0 0 13px; }
 .welcome h1 { font-size: clamp(30px,3.4vw,46px); letter-spacing: -1.5px; line-height: 1.3; margin: 0 0 18px; font-weight: 720; }
-.welcome-copy { max-width: 520px; color: var(--muted); line-height: 1.85; font-size: 14px; margin: 0 0 29px; }
 .primary, .secondary { border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 0; font-weight: 600; font-size: 13px; min-height: 38px; padding: 0 16px; }
 .primary { background: var(--brand); color: white; box-shadow: 0 5px 13px #6664df20; }.primary:hover:not(:disabled) { filter: brightness(1.06); }
 .secondary { background: var(--panel); border: 1px solid var(--line); color: var(--ink); }.secondary:hover { border-color: var(--brand); color: var(--brand); }
@@ -128,7 +127,6 @@ kbd { font: 10px "Segoe UI", sans-serif; padding: 2px 5px; border: 1px solid var
   button svg { width: 14px; }
   .draft-error { position: absolute; top: calc(100% + 8px); left: 0; padding: 6px 10px; font-size: 12px; background: var(--panel); color: #cd6151; box-shadow: 0 2px 12px #17172d14; border-radius: 7px; overflow-wrap: anywhere; }
 }
-.canvas-hint { position: absolute; left: 22px; bottom: 17px; color: var(--muted); opacity: .75; font-size: 10px; pointer-events: none; }
 .float { position: absolute; display: flex; align-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; box-shadow: 0 4px 15px #252a3d0b; }
 .zoom { bottom: 16px; right: 20px; height: 35px; padding: 3px; }
 .zoom button { width: 28px; height: 27px; display: grid; place-items: center; border: 0; border-radius: 5px; background: none; color: var(--muted); }.zoom button:hover { background: var(--soft); color: var(--brand); }.zoom svg { width: 14px; }
