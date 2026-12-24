@@ -14,6 +14,8 @@ Assert-LastCommand 'Frontend build'
 Assert-LastCommand 'Layout tests'
 & python.exe contracts/v1/check.py --tsc (Join-Path $root 'node_modules/typescript/lib/tsc.js')
 Assert-LastCommand 'Contract checks'
+& python.exe -B tests/test_filemind_map.py
+Assert-LastCommand 'Read-only map checks'
 
 if ($SkipNative) {
   Write-Warning 'Native tests skipped'
