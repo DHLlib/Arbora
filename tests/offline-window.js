@@ -107,6 +107,19 @@
       singleClick(name)
       query('canvas').dispatchEvent(new MouseEvent('dblclick',{...point,button:0,bubbles:true}))
     }
+    // A watcher can draw the new node before its draft slot disappears.
+    // Wait for the post-layout paint and hit the visible label, never a
+    // coordinate cached while the draft was still occupying the next row.
+    const waitForNodeLayout = async name => {
+      const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve))
+      await nextFrame()
+      await untilAsync(async () => {
+        const before = visibleLabels.has(name) && labels.get(name)
+        await nextFrame()
+        const after = visibleLabels.has(name) && labels.get(name)
+        return before && after && before.clientX === after.clientX && before.clientY === after.clientY
+      }, 'stable visible node '+name)
+    }
     const clickDelay = window.fileMindDoubleClickMs + 60
     if(!Number.isFinite(clickDelay)) throw Error('missing system double click interval')
     doubleClick('canvas-test')
@@ -328,10 +341,7 @@
     type('.draft-node [type=url]','https://example.com/')
     blank()
     await until(() => !query('.draft-node'), 'inline link committed')
-    // The watcher can draw the new node while its draft still occupies a
-    // layout slot. Click only after the canvas has rendered the final layout.
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-    await until(() => visibleLabels.has('资料地址.url'), 'inline link visible after draft closes')
+    await waitForNodeLayout('资料地址.url')
     doubleClick('资料地址.url')
     await until(() => query('.file-card[data-kind=url]'), 'double click opens url card')
     if(await invoke('test_open_count')!==0)throw Error('url double click opened a system program')
@@ -431,9 +441,16 @@
     type('.note-title','说明.md')
     type('.text-card textarea','# 文件说明')
     query('.confirm-create').click()
-    await until(()=>!query('.text-card') && labels.has('说明.md'),'create markdown')
+    await until(()=>!query('.text-card'),'create markdown')
+    await waitForNodeLayout('说明.md')
     doubleClick('说明.md')
-    await until(()=>query('.text-card textarea')?.value==='# 文件说明','edit markdown inline')
+    await until(()=>query('.text-card[data-mode=file] textarea')?.value==='# 文件说明' &&
+      query('.note-title')?.value==='说明', 'edit markdown inline')
+    type('.text-card textarea','# 更新后的文件说明')
+    await until(()=>query('.note-save:not(:disabled)'), 'markdown changed')
+    query('.note-save').click()
+    await until(()=>query('.note-status')?.textContent.includes('已保存') &&
+      query('.text-card textarea')?.disabled===false, 'save markdown')
     query('.text-card textarea').focus()
     press('Escape')
     await until(()=>!query('.text-card'),'close markdown')

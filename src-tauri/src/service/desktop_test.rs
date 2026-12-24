@@ -321,7 +321,7 @@ fn offline_window() {
     );
     assert_eq!(fs::read(target.join("待整理.txt")).unwrap(), b"staged");
     assert_eq!(fs::read(target.join("待整理 (2).txt")).unwrap(), b"staged");
-    assert_eq!(fs::read_to_string(target.join("说明.md")).unwrap(), "# 文件说明");
+    assert_eq!(fs::read_to_string(target.join("说明.md")).unwrap(), "# 更新后的文件说明");
     assert_eq!(fs::read(source).unwrap(), b"staged");
     assert_eq!(fs::read(folder.join("child.txt")).unwrap(), b"child");
     assert_eq!(
