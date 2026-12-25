@@ -1,4 +1,4 @@
-use crate::disk::{err, id, invalid, normal, Fault, R};
+use crate::disk::{display_path, err, id, invalid, normal, path_error, Fault, R};
 use crate::project::validate;
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -11,14 +11,6 @@ use std::{
 use std::os::windows::fs::OpenOptionsExt;
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-
-fn display_root(path: &str) -> String {
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else {
-        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
-    }
-}
 
 pub fn remember(file: &Path, root: &Path, project_id: &str) -> R<()> {
     fs::create_dir_all(file.parent().ok_or_else(invalid)?)?;
@@ -59,7 +51,7 @@ pub fn list(file: &Path) -> R<Value> {
     let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut statement = db.prepare("SELECT recent_id,path,opened FROM recent ORDER BY seq DESC")?;
     let rows = statement.query_map([], |row| {
-        let display = display_root(&row.get::<_, String>(1)?);
+        let display = display_path(&row.get::<_, String>(1)?);
         let name = Path::new(&display)
             .file_name()
             .and_then(|n| n.to_str())
@@ -103,18 +95,19 @@ pub(crate) fn resolve(file: &Path, recent_id: &str) -> R<(PathBuf, IndexPin)> {
         .optional()?
         .ok_or_else(missing)?;
     let root = PathBuf::from(path);
-    normal(&root)?;
+    normal(&root).map_err(path_error("读取根目录", &root))?;
     let index = root.join(".filemind");
-    normal(&index)?;
+    normal(&index).map_err(path_error("检查项目索引", &index))?;
     #[cfg(windows)]
     let pin = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(&index)?;
+        .open(&index).map_err(path_error("读取项目索引", &index))?;
     #[cfg(unix)]
-    let pin = crate::platform::open_read(&index)?;
+    let pin = crate::platform::open_read(&index).map_err(path_error("读取项目索引", &index))?;
     let pin = IndexPin { file: pin, project_id: expected };
-    let db = crate::disk::open_index_file(&index, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = crate::disk::open_index_file(&index, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(path_error("读取项目索引", &index))?;
     validate(&db)?;
     pin.verify(&index, &db)?;
     Ok((root, pin))

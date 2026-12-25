@@ -328,8 +328,8 @@ impl Service {
         let inbox = changed.clone();
         // Subscribe before the first directory snapshot, including on reopen.
         // Changes during startup are queued until the initial job finishes.
-        normal(path)?;
-        let watch_path = fs::canonicalize(path)?;
+        normal(path).map_err(path_error("读取根目录", path))?;
+        let watch_path = fs::canonicalize(path).map_err(path_error("解析根目录", path))?;
         let root = watch_path.clone();
         let watcher =
             notify::RecommendedWatcher::new(move |event: notify::Result<notify::Event>| {
@@ -790,7 +790,21 @@ impl Service {
     fn handle(&self, app: AppHandle, cmd: &str, request: V) -> Result<V, V> {
         let rid = &request["requestId"];
         let d = &request["data"];
-        let fail = |error: Fault| json!({"requestId":rid,"apiVersion":1,"error":error.json()});
+        let fail = |error: Fault| {
+            #[cfg(all(windows, feature = "portable"))]
+            let error = if error.0 == "ACCESS_DENIED"
+                && matches!(cmd, "project_pick_open" | "project_recent_open" | "project_open")
+                && crate::platform::low_integrity()
+            {
+                Fault(error.0, format!(
+                    "{}\nFileMind 正以低完整性运行。请将原 ZIP 重新解压到个人「下载」文件夹，再从那里启动 FileMind.exe。",
+                    error.1
+                ))
+            } else {
+                error
+            };
+            json!({"requestId":rid,"apiVersion":1,"error":error.json()})
+        };
         let pass = |data: V| json!({"requestId":rid,"apiVersion":1,"data":data});
         if request["apiVersion"] != 1 {
             return Err(fail(Fault(
@@ -852,7 +866,8 @@ impl Service {
             selected.and_then(|path| match path {
                 None => Ok(V::Null),
                 Some(root) => {
-                    let bind = !root.join(".filemind").try_exists()?;
+                    let index = root.join(".filemind");
+                    let bind = !index.try_exists().map_err(path_error("检查项目索引", &index))?;
                     self.open_project(&app, &mut state, &root, bind, None)
                 }
             })

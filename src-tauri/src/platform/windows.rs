@@ -19,6 +19,49 @@ use windows_sys::Win32::{
 };
 pub(crate) type ProjectLock = OwnedHandle;
 
+// Only used after Windows denied access. The directory ACL alone cannot tell
+// whether a portable executable inherited a low mandatory integrity label.
+#[cfg(feature = "portable")]
+pub(crate) fn low_integrity() -> bool {
+    use windows_sys::Win32::{
+        Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+            SECURITY_MAX_SID_SIZE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        },
+        System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID,
+    };
+    #[repr(C)]
+    struct LabelBuffer {
+        label: TOKEN_MANDATORY_LABEL,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+    // GetTokenInformation returns the label and its SID in the same aligned
+    // buffer. Read the RID before either the buffer or the token is dropped.
+    unsafe {
+        let mut raw = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) == 0 {
+            return false;
+        }
+        let token = OwnedHandle::from_raw_handle(raw);
+        let mut buf = std::mem::MaybeUninit::<LabelBuffer>::uninit();
+        let mut len = 0;
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of::<LabelBuffer>() as u32,
+            &mut len,
+        ) == 0
+        {
+            return false;
+        }
+        let sid = (*buf.as_ptr()).label.Label.Sid;
+        !sid.is_null()
+            && *GetSidSubAuthorityCount(sid) == 1
+            && *GetSidSubAuthority(sid, 0) < SECURITY_MANDATORY_MEDIUM_RID as u32
+    }
+}
+
 // A project can be opened from different portable copies, with different
 // profile and temporary directories. Keep the reservation in Windows instead.
 pub(crate) fn reserve_project(root: &Path) -> R<OwnedHandle> {

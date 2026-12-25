@@ -29,12 +29,42 @@ pub(crate) fn open_index_file(path: &Path, flags: rusqlite::OpenFlags) -> R<rusq
         }
         db
     };
+    // SQLite can silently retry a requested read/write open as read-only.
+    // A live session must be writable before running any migration or scan.
+    if flags.contains(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        && db.is_readonly(rusqlite::MAIN_DB)?
+    {
+        return err("ACCESS_DENIED", "索引仅可读取，请检查项目目录和索引的写入权限。");
+    }
     Ok(db)
 }
 
 pub type R<T> = Result<T, Fault>;
 #[derive(Debug)]
 pub struct Fault(pub &'static str, pub String);
+
+pub(crate) fn display_path(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
+}
+
+/// Add the failing step to OS errors without losing the IPC error code.
+pub(crate) fn path_error<'a, E: Into<Fault>>(
+    action: &'static str,
+    path: &'a Path,
+) -> impl FnOnce(E) -> Fault + 'a {
+    move |error| {
+        let Fault(code, message) = error.into();
+        if !matches!(code, "ACCESS_DENIED" | "FILE_IN_USE" | "IO_ERROR" | "NOT_FOUND") {
+            return Fault(code, message);
+        }
+        let path = display_path(&path.to_string_lossy());
+        Fault(code, format!("无法{action}「{path}」。{message}"))
+    }
+}
 impl Fault {
     pub fn json(&self) -> V {
         json!({"code":self.0,"message":self.1,"retryable":matches!(self.0,"FILE_IN_USE"|"RUNNING_APP"|"IO_ERROR"|"INDEX_BUSY"|"STALE_PLAN"|"DISK_FULL")})

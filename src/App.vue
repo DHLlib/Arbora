@@ -30,6 +30,7 @@ const description = ref<InstanceType<typeof DirectoryDescription>>()
 const detailNode = ref<NodeView>()
 const descriptionBusy = computed(() => description.value?.dirty || description.value?.saving)
 const opening = ref(false)
+const openError = ref('')
 const closing = ref(false)
 const navigating = ref(false)
 const recentProjects = ref<RecentProject[]>([])
@@ -135,6 +136,7 @@ function showChange(next: Change) {
 }
 async function openProject(recent?: RecentProject) {
   if (opening.value || store.project) return
+  openError.value = ''
   opening.value = true
   try {
     const project = recent
@@ -145,7 +147,10 @@ async function openProject(recent?: RecentProject) {
       await nextTick()
       map.value?.fit()
     }
-  } catch (error) { store.report(error) }
+  } catch (error: any) {
+    if (error?.code === 'ACCESS_DENIED') openError.value = error.message
+    else store.report(error)
+  }
   finally { opening.value = false }
 }
 watch(() => store.project?.sessionId, id => {
@@ -668,6 +673,9 @@ onUnmounted(() => {
       <button class="primary open-root" :disabled="opening" @click="openProject()">
         <LoaderCircle v-if="opening" class="spin"/><FolderOpen v-else/>选择根文件夹
       </button>
+      <div v-if="openError" class="open-error" role="alert">
+        <AlertTriangle :size="16" aria-hidden="true"/><span>{{ openError }}</span>
+      </div>
       <section class="recent-projects" aria-labelledby="recent-title">
         <h2 id="recent-title">已打开列表</h2>
         <p v-if="!recentProjects.length">暂无记录</p>

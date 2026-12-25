@@ -151,21 +151,25 @@ impl Project {
     }
     pub(crate) fn open_pinned(dir: &Path, bind: bool, index: &Path,
         pin: Option<&crate::recent_projects::IndexPin>) -> R<(Self, Scan)> {
-        normal(dir)?;
-        let root = fs::canonicalize(dir)?;
+        normal(dir).map_err(path_error("读取根目录", dir))?;
+        let root = fs::canonicalize(dir).map_err(path_error("解析根目录", dir))?;
         if root.to_str().is_none() {
             return err("INVALID_ARGUMENT", "暂不支持非 UTF-8 的项目路径");
         }
         // Production stores .filemind in the root. A benchmark operating on a
         // private database copy must never reserve the user's live session.
-        let lock = crate::platform::reserve_project(index.parent().ok_or_else(invalid)?)?;
+        let parent = index.parent().ok_or_else(invalid)?;
+        let lock = crate::platform::reserve_project(parent)
+            .map_err(path_error("锁定项目目录", parent))?;
         if bind {
-            if root.join(".filemind.json").try_exists()? {
+            let legacy = root.join(".filemind.json");
+            if legacy.try_exists().map_err(path_error("检查旧索引", &legacy))? {
                 return err("INDEX_INVALID", "检测到旧索引，未修改文件");
             }
-            fs::File::create_new(index)?;
+            fs::File::create_new(index).map_err(path_error("创建项目索引", index))?;
         }
-        let db = open_index_file(index, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let db = open_index_file(index, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(path_error("打开项目索引", index))?;
         if let Some(pin) = pin {
             pin.verify(index, &db)?;
         }
@@ -236,10 +240,11 @@ impl Project {
             }
             remove_legacy_owner_files(&this.db)?;
         }
-        let mut scan = Scan::start(&this, &this.rid)?;
+        let mut scan = Scan::start(&this, &this.rid)
+            .map_err(path_error("读取根目录", &this.root))?;
         // Never publish a stale root listing after offline changes. Descendants
         // remain queued for the background worker.
-        scan.batch(&this, true, |_| Ok(()))?;
+        scan.batch(&this, true, |_| Ok(())).map_err(path_error("扫描根目录", &this.root))?;
         Ok((this, scan))
     }
     pub fn rev(&self) -> R<i64> {

@@ -3,6 +3,43 @@ use crate::{directory::Reader, disk::*, platform, project::Project, scan::Scan};
 use std::{fs, path::Path};
 use tempfile::tempdir;
 
+#[test]
+fn open_errors_keep_the_ipc_code_and_identify_the_failed_step() {
+    let path = Path::new(r"\\?\D:\movies\.filemind");
+    let denied = path_error("创建项目索引", path)(Fault("ACCESS_DENIED", "拒绝访问".into()));
+    assert_eq!(denied.0, "ACCESS_DENIED");
+    assert_eq!(denied.1, r"无法创建项目索引「D:\movies\.filemind」。拒绝访问");
+    assert_eq!(display_path(r"\\?\UNC\server\share"), r"\\server\share");
+    let busy = path_error("锁定项目目录", path)(Fault("INDEX_BUSY", "项目已打开".into()));
+    assert_eq!(busy.1, "项目已打开");
+}
+
+#[cfg(windows)]
+#[test]
+fn read_only_index_allows_inspection_but_rejects_a_writable_session() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("movies");
+    fs::create_dir(&root).unwrap();
+    drop(Project::open(&root, true).unwrap());
+    let index = root.join(".filemind");
+    let original = fs::read(&index).unwrap();
+    let permissions = fs::metadata(&index).unwrap().permissions();
+    let mut readonly = permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&index, readonly).unwrap();
+    let inspect = open_index_file(&index, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY);
+    assert!(inspect.unwrap().is_readonly(rusqlite::MAIN_DB).unwrap());
+    let result = Project::open(&root, false);
+    fs::set_permissions(&index, permissions).unwrap();
+    let Err(Fault(code, message)) = result else {
+        panic!("read-only index admitted as a writable session");
+    };
+    assert_eq!(code, "ACCESS_DENIED");
+    assert!(message.contains(r"movies\.filemind"), "{message}");
+    assert_eq!(fs::read(&index).unwrap(), original);
+    Project::open(&root, false).unwrap();
+}
+
 fn listing(root: &Path) -> crate::directory::Listing {
     let root = fs::canonicalize(root).unwrap();
     Reader::default()
