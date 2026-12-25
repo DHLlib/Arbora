@@ -51,6 +51,13 @@ fn offline_window() {
     fs::write(watched.join("外部离线删.txt"), "offline").unwrap();
     fs::write(watched.join("外部保留.txt"), "keep").unwrap();
     paths.push_back(watch_root.clone());
+    let groups = temp.path().join("batch-test");
+    fs::create_dir_all(groups.join("副本位置")).unwrap();
+    fs::create_dir(groups.join("移动位置")).unwrap();
+    fs::write(groups.join("分组甲.txt"), b"first").unwrap();
+    fs::write(groups.join("分组乙.txt"), b"second").unwrap();
+    fs::write(groups.join("副本位置/分组甲.txt"), b"original").unwrap();
+    paths.push_back(groups.clone());
     let mut context = tauri::generate_context!();
     configure_window(&mut context);
     context.config_mut().app.windows[0].visible = false;
@@ -310,6 +317,7 @@ fn offline_window() {
         "externalCreate",
         "closedDeleteReopen",
         "retrySafety",
+        "selectionTransfers",
         "realNames",
         "directoryDescription",
         "searchPages",
@@ -324,6 +332,12 @@ fn offline_window() {
         );
     }
     assert!(!watch_root.join("已索引目录/外部在线删.txt").exists());
+    assert_eq!(fs::read(groups.join("副本位置/分组甲.txt")).unwrap(), b"original");
+    assert_eq!(fs::read(groups.join("副本位置/分组甲 (2).txt")).unwrap(), b"first");
+    assert_eq!(fs::read(groups.join("副本位置/分组乙.txt")).unwrap(), b"second");
+    assert_eq!(fs::read(groups.join("移动位置/分组甲.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(groups.join("移动位置/分组乙.txt")).unwrap(), b"second");
+    assert!(!groups.join("分组甲.txt").exists() && !groups.join("分组乙.txt").exists());
     assert_eq!(fs::read_to_string(watch_root.join("重试验证.txt")).unwrap(), "第二次保存");
     assert!(!watch_root.join("已索引目录/外部离线删.txt").exists());
     assert_eq!(

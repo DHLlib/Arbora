@@ -1,0 +1,21 @@
+{
+  "allow": {
+    "image": ["jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif", "avif", "ico"],
+    "video": ["mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv", "mpg", "mpeg", "m2ts", "flv", "ogv", "3gp", "rmvb"],
+    "audio": ["mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "opus", "wma", "aif", "aiff", "alac", "amr"],
+    "archive": ["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "lz4"],
+    "pdf": ["pdf"],
+    "document": ["doc", "docx", "odt", "rtf", "wps"],
+    "spreadsheet": ["xls", "xlsx", "ods", "et", "csv", "tsv"],
+    "presentation": ["ppt", "pptx", "odp", "dps"],
+    "text": ["txt", "md", "markdown", "json", "log"],
+    "ebook": ["epub", "mobi", "azw3"]
+  },
+  "blockedInner": [
+    "exe", "com", "scr", "pif", "dll", "sys", "cpl", "msc", "msi", "msp", "mst", "msix", "appx", "appinstaller",
+    "lnk", "url", "scf", "website", "webloc", "desktop", "reg", "inf", "hta", "chm", "html", "htm", "svg",
+    "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "vb", "wsf", "wsh", "wsc", "js", "jse", "mjs", "cjs", "ts", "mts", "cts",
+    "sh", "bash", "zsh", "fish", "command", "py", "pyw", "pl", "rb", "php", "jar", "class", "apk", "app", "appimage",
+    "dmg", "pkg", "deb", "rpm", "run", "bin", "iso", "docm", "dotm", "xlsm", "xlam", "xlsb", "pptm", "ppsm"
+  ]
+}

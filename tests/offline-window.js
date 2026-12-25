@@ -606,6 +606,71 @@
     result.retrySafety=true
     query('.home-link').click()
     await until(() => query('.open-root'), 'final close watch-case')
+    query('.open-root').click()
+    const sampleNames=['分组甲.txt','分组乙.txt','副本位置','移动位置']
+    await until(() => sampleNames.every(name=>visibleLabels.has(name)) &&
+      query('.workspace[aria-busy=false]'), 'batch fixture')
+    const hotkey = (key, ctrlKey=false) =>
+      query('canvas').dispatchEvent(new KeyboardEvent('keydown',{key,ctrlKey,bubbles:true,cancelable:true}))
+    const modified = (name, flags) => {
+      const point = {...labels.get(name),...flags}
+      pointer('pointerdown',point)
+      pointer('pointerup',point)
+    }
+    const dragBetween=(a,b)=>{
+      pointer('pointerdown',a)
+      pointer('pointermove',b)
+      pointer('pointerup',b)
+    }
+    const sizeIs = count=>query('.selection-strip b')?.textContent==='已选 '+count+' 项'
+    const sorted=[...sampleNames].sort((a,b)=>labels.get(a).clientY-labels.get(b).clientY)
+    const topPoint=labels.get(sorted[0]),bottomPoint=labels.get(sorted.at(-1))
+    dragBetween({clientX:topPoint.clientX-72,clientY:topPoint.clientY-30},
+      {clientX:bottomPoint.clientX+40,clientY:bottomPoint.clientY+30})
+    await until(()=>sizeIs(4),'box selection')
+    modified('分组甲.txt',{ctrlKey:true})
+    await until(()=>sizeIs(3),'toggle an item')
+    hotkey('Escape')
+    modified(sorted[0],{ctrlKey:true})
+    modified(sorted.at(-1),{shiftKey:true})
+    await until(()=>sizeIs(4),'shift sibling range')
+    hotkey('Escape')
+    const selectPair=async()=>{
+      modified('分组甲.txt',{ctrlKey:true})
+      modified('分组乙.txt',{ctrlKey:true})
+      await until(()=>sizeIs(2),'select two siblings')
+    }
+    await selectPair()
+    hotkey('Delete')
+    await until(()=>query('.transfer-review .transfer-submit.danger'), 'full batch trash review')
+    hotkey('Escape')
+    await until(()=>!query('.modal'),'cancel batch deletion')
+    dragBetween(labels.get('分组乙.txt'),labels.get('移动位置'))
+    await until(()=>query('.transfer-title')?.textContent.includes('移动 2 项'),'drag group review')
+    hotkey('Escape')
+    await until(()=>!query('.modal'),'cancel group move')
+    const pasteAt=async (name,op)=>{
+      const action=op==='移动'?'剪切':'复制'
+      await until(()=>query('.workspace:not([inert])')&&query('.toast')?.textContent.includes('已'+action+' 2 项'), 'clipboard '+action)
+      singleClick(name)
+      hotkey('v',true)
+      await until(()=>query('.transfer-title')?.textContent.includes(op+' 2 项'), 'paste to '+name)
+      query('.transfer-submit').click()
+      await until(()=>!query('.modal')&&!query('.job-card')&&query('.toast')?.textContent.includes('已'+op+' 2 项'),op+' both')
+    }
+    hotkey('c',true)
+    await pasteAt('副本位置','复制')
+    await waitForNodeLayout('副本位置')
+    singleClick('副本位置')
+    await until(()=>!visibleLabels.has('分组甲 (2).txt')&&visibleLabels.has('分组乙.txt'),'fold copies')
+    await waitForNodeLayout('分组乙.txt')
+    hotkey('Escape')
+    await selectPair()
+    hotkey('x',true)
+    await pasteAt('移动位置','移动')
+    result.selectionTransfers=true
+    query('.home-link').click()
+    await until(()=>query('.open-root'),'close batch case')
   } catch (e) {result.error = String(e?.stack || e)}
   await window.__TAURI_INTERNALS__.invoke('test_result', result)
 })()

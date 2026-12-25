@@ -9,10 +9,14 @@
 | 会话互斥 | 按目录身份命名的全局互斥量 | 打开项目目录并持有非阻塞排他 flock | 同 Linux |
 | 同卷发布与回滚 | MoveFileW | renameat2 配合 RENAME_NOREPLACE | renamex_np 配合 RENAME_EXCL |
 | 打开和定位 | 系统关联应用、Explorer | 系统关联应用、gdbus 调用 FileManager1.ShowItems | 系统关联应用、open -R |
+| 文件与路径剪贴板 | CF_HDROP、Unicode 文本和序列号 | GTK 文件 URI、GNOME 列表和剪贴板所有权 | AppKit 粘贴板和变更计数 |
+| 文件夹右键入口 | 设置中按需注册当前用户的文件夹及空白处菜单，复用已打开的项目 | 暂未提供 | 暂未提供 |
 | 回收 | IFileOperation 与回收确认 | gio trash | 通过系统 osascript 调用 NSFileManager 的废纸篓接口 |
 | 双击间隔 | GetDoubleClickTime | GTK 设置，读取失败用 400 毫秒 | AppKit NSEvent，读取失败用 500 毫秒 |
 
 Unix 复用已有 rfd、notify 和 open。直接依赖 libc 以调用平台文件接口。Linux 桌面需有可用的 GTK 3、WebKitGTK、D-Bus 和关联应用。定位接口不可用时打开父目录。系统回收命令缺失或目标卷不支持回收时，只有本次提交显式授权 `allowProjectBin=true` 且原对象和完整清单仍匹配，才可移入项目内 `.filemind-recycle`。否则保留原件或进入待修复流程。没有永久删除用户文件的降级路径。
+
+资源管理器菜单只使用当前用户注册表，启动时不自动写入。读取状态不依赖 Windows 注册表事务服务。用户确认更改时先检查两个入口的归属，优先用事务一并提交。若事务服务不可用，逐项复核并修改。操作中途失败会重新读取当前状态，用户可在设置中修复或关闭残留入口。其他程序占用的同名菜单不会被接管。
 
 ## 名称、身份和覆盖范围
 

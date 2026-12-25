@@ -14,11 +14,14 @@ use tauri::{AppHandle, DragDropEvent, Emitter, Manager, WindowEvent};
 
 mod cache;
 mod receipt;
+mod transfer;
 use cache::{Jobs, ReplayCache};
 
 #[derive(Default)]
 struct Inner {
     project: Option<Project>,
+    launch: crate::launch::Inbox,
+    clipboard: Option<transfer::Selection>,
     sources: HashMap<String, (PathBuf, String, Instant)>,
     previews: HashMap<String, (String, bool, Instant)>,
     plans: HashMap<String, Plan>,
@@ -108,6 +111,7 @@ fn pick_sources(app: &AppHandle, data: &V) -> R<Vec<PathBuf>> {
 }
 impl Inner {
     fn clear_session(&mut self) {
+        self.clipboard = None;
         self.sources = HashMap::new();
         self.previews = HashMap::new();
         self.plans = HashMap::new();
@@ -415,6 +419,7 @@ impl Service {
         if !scan.done() {
             self.spawn(app, &p, None, p.rid.clone(), Some(scan), false)?;
         }
+        st.launch.listen(app, &p);
         st.project = Some(p);
         let mut state =
             self.dispatch(app, st, "project_state", &json!({"sessionId":session}))?;
@@ -429,6 +434,27 @@ impl Service {
     }
     fn dispatch(&self, app: &AppHandle, st: &mut Inner, cmd: &str, d: &V) -> R<V> {
         match cmd {
+            "shell_menu_get" => return crate::shell_menu::status(),
+            "shell_menu_set" => return crate::shell_menu::set(d["enabled"].as_bool().ok_or_else(invalid)?),
+            "clipboard_write" => return transfer::write(app, st, d),
+            "clipboard_read" => return transfer::read(app, st, d),
+            "project_launch" => {
+                let Some(req) = st.launch.take(st.project.as_ref())? else {
+                    return Ok(V::Null);
+                };
+                let opened = if st.project.is_none() {
+                    match self.open_project(app, st, &req.root, req.bind, None) {
+                        Ok(project) => Some(project),
+                        Err(e) if req.redirect(&e) => { app.exit(0); return Ok(V::Null); }
+                        Err(e) => return Err(e),
+                    }
+                } else { None };
+                let p = st.project.as_ref().unwrap();
+                let before = p.rev()?;
+                let result = req.finish(p, opened);
+                if p.rev()? != before { tree(app, p, "external"); }
+                return Ok(result);
+            }
             "project_recent_list" => return crate::recent_projects::list(&recent_file(app)?),
             "project_recent_open" => {
                 if st.project.is_some() {
@@ -530,6 +556,7 @@ impl Service {
                     return err("INDEX_BUSY", "请等待任务完成或先取消");
                 }
                 st.watcher = None;
+                st.launch.close();
                 st.project = None;
                 st.clear_session();
                 *self.jobs.lock().unwrap() = Jobs::default();
@@ -723,11 +750,7 @@ impl Service {
                                     let v = read(&path)?.0;
                                     open::that_detached(field(&v["content"], "url")?)?;
                                 }
-                                "file"
-                                    if !matches!(
-                                        path.extension().and_then(|x| x.to_str()),
-                                        Some("pdf" | "csv")
-                                    ) =>
+                                "file" if !crate::associations::can_open(&path) =>
                                 {
                                     return err("FORBIDDEN", "该类型仅支持在资源管理器中定位")
                                 }
@@ -780,7 +803,7 @@ impl Service {
             [jid], |row| row.get(0),
         ).optional()?;
         let op = op.filter(|v| matches!(v.as_str(),
-            "create" | "import" | "rename" | "move" | "trash" | "attach" | "relink" | "indexMode"
+            "create" | "import" | "copy" | "rename" | "move" | "trash" | "attach" | "relink" | "indexMode"
         )).ok_or_else(missing)?;
         Ok(json!({"sessionId":sid,"jobId":jid,"op":op,"state":"needsRepair",
             "seq":0,"processed":0,"total":null,"bytesCopied":"0",
@@ -793,7 +816,7 @@ impl Service {
         let fail = |error: Fault| {
             #[cfg(all(windows, feature = "portable"))]
             let error = if error.0 == "ACCESS_DENIED"
-                && matches!(cmd, "project_pick_open" | "project_recent_open" | "project_open")
+                && matches!(cmd, "project_pick_open" | "project_recent_open" | "project_open" | "project_launch")
                 && crate::platform::low_integrity()
             {
                 Fault(error.0, format!(
@@ -824,10 +847,10 @@ impl Service {
         if let Some(result) = state.replay(&key, cmd, d).map_err(fail)? {
             return result;
         }
-        let window_write = matches!(cmd, "project_open" | "project_pick_open"
+        let window_write = matches!(cmd, "project_open" | "project_pick_open" | "project_launch" | "shell_menu_set"
             | "project_recent_open" | "project_close" | "appearance_set");
         let session_write = matches!(cmd, "node_title" | "node_collapse" | "change_commit"
-            | "directory_describe" | "content_write" | "sync_scan" | "issue_ignore");
+            | "clipboard_write" | "directory_describe" | "content_write" | "sync_scan" | "issue_ignore");
         if window_write {
             state.window_replies.prepare().map_err(fail)?;
         } else if session_write {
@@ -1035,6 +1058,11 @@ pub fn run() {
         .unwrap_or_else(|error| startup_failed(error));
 }
 endpoints!(
+    shell_menu_get,
+    shell_menu_set,
+    clipboard_write,
+    clipboard_read,
+    project_launch,
     sources_pick,
     project_preview,
     project_open,

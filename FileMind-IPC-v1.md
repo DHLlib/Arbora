@@ -57,6 +57,11 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 
 | 命令 | data 入参 | data 成功值 | 行为 |
 | --- | --- | --- | --- |
+| `shell_menu_get` | `{}` | `ShellMenuState` | 读取当前用户的文件夹和文件夹背景两处入口。返回 supported、enabled、needsRepair |
+| `shell_menu_set` | `enabled` | `ShellMenuState` | 仅在用户主动点击后写入或清理本程序拥有的当前用户注册项。路径取当前进程 |
+| `project_launch` | `{}` | `(Target + project + warning) 或 null` | 消费原生目录打开请求。首次启动返回 Project，已打开时 project 为空。warning 指示只能定位到上级等情况。无请求返回 null，不接收网页端路径 |
+| `clipboard_write` | `Session + nodeIds, text` | `{ nodeIds, system }` | true 写入所选真实路径文本，false 写入顶层对象与伴生目录的文件列表。返回实际选中的节点 ID，system 指示是否写入系统剪贴板 |
+| `clipboard_read` | `Session` | `{ nodes, sources }` | 当前会话的文件选择返回核对过身份的节点。外部来源返回临时导入凭证，只复制。两个数组为空表示没有可粘贴文件 |
 | `sources_pick` | `kind, multiple` | `{ sources }` | 打开原生选择器。用户取消返回空数组。一次最多 100 个顶层项 |
 | `project_preview` | `sourceId` | `ProjectPreview` | 只读探测目录、索引头、备份及根级样本，返回允许的打开方式 |
 | `project_pick_open` | `{}` | `Project \| null` | 使用 Windows 原生目录选择器选择根目录，选定后直接打开已有索引或首次绑定，取消返回 null。初始位置为“文档”，不预先展开任意最近项目路径 |
@@ -130,6 +135,7 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 | `create` | `parentId, draft, conflict` | 新建目录、文本、Word、Excel、PPT 或网址。仅 `kind='text'` 接受可选的 `text` 和 `format`，格式为 `txt`（默认）、`md`、`csv` 或 `json`，扩展名按格式生成。省略正文或给空串均新建空正文，非字符串和无效格式返回 `INVALID_ARGUMENT`。正文按 UTF-8 计上限 2 MiB，超限返回 `UNSUPPORTED_CONTENT`。提交时先写入并同步暂存文件，再移动到目标路径。网址须填 `url`，图片走 import |
 | `import` | `parentId, sourceId, indexMode, conflict` | 每次一个顶层项，只复制。文件传 full。目录默认 full，其他模式只影响索引深度。运行中应用目录直接拒绝 |
 | `rename` | `nodeId, newName, title, conflict` | `newName` 是含原扩展名的单段名称。根禁止。v1 的 `title` 字段原样回传旧值或传 `auto`，两者均保留原有旧标题。试图同时新增或更改旧标题返回 `FORBIDDEN` |
+| `copy` | `nodeId, parentId, conflict` | 项目内复制整个分支，文件含伴生目录。复制件使用新 ID。禁止复制根、复制到自身或后代，不覆盖目标。仅新版前端主动请求时使用 |
 | `move` | `nodeId, parentId, beforeId, conflict` | 在目标父节点下插到锚点之前，null 表示末尾。锚点必须是目标直接子项且不能指向自身。禁止移动根或形成环 |
 | `trash` | `nodeId` | 仅回收，禁止根。计划必须含实际后代数和未收录数量。用户核对完整清单后才允许确认 |
 | `attach` | `nodeId, directoryId` | 将同级普通目录转为文件或网址的伴生目录，原目录节点退出树，子项 ID 保持不变。描述及其目录身份同事务转交伴生目录。目录须为完整索引且核对完成。存在自定义标题、异常或未解决告警时返回 `REPAIR_REQUIRED`，保留原目录信息 |
@@ -146,6 +152,7 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 
 | 事件名 | data | 消费规则 |
 | --- | --- | --- |
+| `fm:launch` | `{}` | 已打开的项目收到定位请求时唤醒前端。订阅后主动调用一次 project_launch，避免丢失启动时的请求 |
 | `fm:sources-dropped` | `{ sources, position? }` | 只发给接收拖放的窗口。`position` 为窗口物理像素坐标，用于定位画布暂存卡片。连线选定父节点后才调用 `change_preview` |
 | `fm:tree-changed` | `sessionId, revision, origin, changedIds, parentIds, removedIds, reset` | changedIds 重取，parentIds 重读子页，removedIds 移出缓存。总 ID 超过 500 时置 reset 并清空三数组 |
 | `fm:job-changed` | `Job` | 按 sessionId、jobId 和递增 seq 去重。进度最多每秒 10 次，终态立即发出。丢消息可用 job_get 核对，过期的后台扫描可通过 project_state 刷新现状 |

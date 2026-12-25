@@ -17,13 +17,22 @@ export async function on<K extends keyof Events>(event:K,fn:(v:Events[K])=>void)
  if(native)await listen<Payload<K>>(event,e=>{if(e.payload.apiVersion===1)fn(e.payload.data)})
 }
 export const useMind=defineStore('mind',()=>{
- const project=ref<Project>(),selectedId=ref(''),children=ref<Record<string,NodeView[]>>({}),more=ref<Record<string,string>>({})
+ const project=ref<Project>(),children=ref<Record<string,NodeView[]>>({}),more=ref<Record<string,string>>({})
+ const focusId=ref(''),anchorId=ref(''),marked=ref<string[]>([]),cutIds=ref<string[]>([])
+ function selectMany(ids:string[],focus=ids.at(-1)??'',anchor=focus){
+   marked.value=ids
+   focusId.value=focus
+   anchorId.value=anchor
+ }
+ const selectedId=computed({get:()=>focusId.value,set:(id:string)=>selectMany(id?[id]:[],id)})
  const job=ref<Job>(),appearance=ref<Appearance>({theme:'system',backgroundOpacity:1,version:0})
  const toast=ref('')
  const session=computed(()=>({sessionId:project.value?.sessionId??''}))
  const target=(nodeId:string)=>({...session.value,nodeId})
  const nodes=computed(()=>new Map([...(project.value?[project.value.root]:[]),...Object.values(children.value).flat()].map(n=>[n.nodeId,n])))
  const selected=computed(()=>nodes.value.get(selectedId.value)??project.value?.root)
+ const selection=computed(()=>marked.value.flatMap(id=>nodes.value.get(id)??[]))
+ const selectedIds=computed(()=>new Set(selection.value.map(n=>n.nodeId)))
  let timeout=0
  function say(s:string){toast.value=s;clearTimeout(timeout);timeout=window.setTimeout(()=>toast.value='',4600)}
  function report(e:any){say(e?.message??String(e))}
@@ -78,6 +87,10 @@ export const useMind=defineStore('mind',()=>{
  }
  if(state.sessionId!==session.value.sessionId)return
  for(const k of Object.keys(children.value))if(!visible.has(k)){delete children.value[k];delete more.value[k]}
+ if(marked.value.length>1){
+   const ids=[...selectedIds.value]
+   if(ids.length!==marked.value.length)selectMany(ids,ids.includes(focusId.value)?focusId.value:ids.at(-1))
+ }
  }catch(e:any){
    if(closing||owner!==session.value.sessionId)return
    if(e?.code==='CURSOR_STALE'){pending=true;return}
@@ -94,7 +107,7 @@ export const useMind=defineStore('mind',()=>{
  if(j.state==='cancelled'){job.value=undefined;throw new Error('已取消任务')}
  if(j.state==='succeeded'){
    job.value=undefined
-   if(j.op==='trash')say(j.projectBin?'已移入项目回收站，可从顶部回收站按钮查看':'已移入系统回收站')
+   if(j.op==='trash'&&!bulk.value)say(j.projectBin?'已移入项目回收站，可从顶部回收站按钮查看':'已移入系统回收站')
    return j.resultNodeId
  }
  await new Promise(r=>setTimeout(r,160))
@@ -153,18 +166,19 @@ export const useMind=defineStore('mind',()=>{
  if(result)await locate(result)
  return result?nodes.value.get(result):undefined
  }
+ const bulk=ref(false)
  function install(drop:(items:Source[],position?:{x:number;y:number})=>void){
  if(!native)return
  void guard(async()=>{
  appearance.value=await call('appearance_get',{})
  await on('fm:sources-dropped',v=>drop(v.sources,v.position))
  await on('fm:tree-changed',v=>{
-   if(v.sessionId!==session.value.sessionId||v.revision<=(project.value?.revision??0))return
+   if(bulk.value||v.sessionId!==session.value.sessionId||v.revision<=(project.value?.revision??0))return
    if(v.origin!=='external'){void guard(reload);return}
    scheduleRefresh()
  })
  await on('fm:issues-changed',v=>{
-   if(v.sessionId===session.value.sessionId&&v.revision>(project.value?.revision??0))scheduleRefresh()
+   if(!bulk.value&&v.sessionId===session.value.sessionId&&v.revision>(project.value?.revision??0))scheduleRefresh()
  })
  })
  }
@@ -180,7 +194,8 @@ export const useMind=defineStore('mind',()=>{
  toast.value=''
  window.clearTimeout(refreshTimer);refreshTimer=0;job.value=undefined
  loaded.clear()
+ cutIds.value=[]
  project.value=undefined;children.value={};more.value={};selectedId.value=''
  }
- return {project,indexing,selectedId,children,more,selected,session,target,job,appearance,toast,say,report,guard,page,reload,wait,start,toggle,locate,plan,commit,install,close}
+ return {project,indexing,selectedId,anchorId,selection,selectedIds,selectMany,nodes,cutIds,bulk,children,more,selected,session,target,job,appearance,toast,say,report,guard,page,reload,wait,start,toggle,locate,plan,commit,install,close}
 })

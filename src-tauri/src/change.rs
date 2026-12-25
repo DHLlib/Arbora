@@ -9,6 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod copy;
+#[cfg(test)]
+mod copy_tests;
 mod operations;
 #[cfg(test)]
 mod operations_tests;
@@ -20,6 +23,16 @@ mod safety_tests;
 mod staging;
 #[cfg(test)]
 mod text_format_tests;
+
+// A missing entry is a record on the source map, not a file to be operated on.
+// Still enumerate the physical tree separately. Unexpected surviving files
+// (including orphaned companion folders) must be copied or shown for review.
+const PRESENT_BRANCH: &str = "WITH RECURSIVE tree(id,depth) AS (
+    SELECT ?1,0 UNION ALL SELECT n.id,t.depth+1 FROM nodes n JOIN tree t ON n.parent_id=t.id
+    WHERE NOT (n.state='missing' AND EXISTS(
+        SELECT 1 FROM issues WHERE node_id=n.id AND part='self' AND reason='missing')
+        AND NOT EXISTS(SELECT 1 FROM issues WHERE node_id=n.id AND reason<>'missing'))
+)";
 
 #[derive(Clone)]
 pub struct Plan {
@@ -61,7 +74,7 @@ fn actual_tree(root: &Path, starts: Vec<PathBuf>) -> R<(String, Vec<PathBuf>)> {
                 let child = entry?.path();
                 let child_name = name(&child)?;
                 if child_name.eq_ignore_ascii_case(".filemind") {
-                    return err("FORBIDDEN", "分支中包含另一个 FileMind 项目，已停止删除");
+                    return err("FORBIDDEN", "分支中包含另一个 FileMind 项目，已停止操作");
                 }
                 safe(&child_name)?;
                 normal(&child)?;
@@ -80,9 +93,14 @@ fn actual_tree(root: &Path, starts: Vec<PathBuf>) -> R<(String, Vec<PathBuf>)> {
 }
 impl Project {
     pub fn plan(&self, c: &V, external: Option<PathBuf>) -> R<Plan> {
+        // Keep only the fingerprint in the service's preview cache.
+        Ok(self.plan_branch(c, external)?.0)
+    }
+
+    fn plan_branch(&self, c: &V, external: Option<PathBuf>) -> R<(Plan, Option<copy::Branch>)> {
         let op = field(c, "op")?;
         let mut new_dir = None;
-        let allow = if matches!(op, "create" | "import" | "rename" | "move") {
+        let allow = if matches!(op, "create" | "import" | "copy" | "rename" | "move") {
             match field(c, "conflict")? {
                 "fail" => false,
                 "keepBoth" => true,
@@ -125,18 +143,21 @@ impl Project {
                 reject_running(p)?;
                 name(p)?
             }
-            "rename" | "move" | "attach" | "indexMode" | "trash" => {
+            "rename" | "move" | "copy" | "attach" | "indexMode" | "trash" => {
                 let node = field(c, "nodeId")?;
                 let old = self.get(node)?;
                 if node == self.rid {
                     return err("FORBIDDEN", "根目录不能执行此操作");
                 }
                 let old_id = field(&old, "parentId")?.to_string();
-                if op != "move" {
+                if !matches!(op, "move" | "copy") {
                     parent = old_id.clone();
                 }
                 old_parent = Some(old_id);
                 let p = self.path(node)?;
+                if matches!(op, "move" | "copy" | "trash") {
+                    self.check_branch_path(node)?;
+                }
                 let n = if op == "attach" {
                     if old["kind"] == "directory" || old["container"].is_string() {
                         return err("INVALID_ARGUMENT", "只能为尚无伴生目录的文件建立关联");
@@ -204,7 +225,7 @@ impl Project {
                     // replace it, including when the client sends "auto".
                     validate_legacy_title(&old, &c["title"])?;
                     n.to_string()
-                } else if op == "move" {
+                } else if matches!(op, "move" | "copy") {
                     name(&p)?
                 } else {
                     return Err(invalid());
@@ -214,7 +235,10 @@ impl Project {
                 }
                 if matches!(op, "rename" | "move" | "trash") {
                     tag.push_str(&old["version"].to_string());
-                    count=Some(self.db.query_row("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT n.id FROM nodes n JOIN tree ON n.parent_id=tree.id) SELECT count(*)-1 FROM tree",[node],|r|r.get::<_,i64>(0))?);
+                    count = Some(self.db.query_row(
+                        &format!("{PRESENT_BRANCH} SELECT count(*)-1 FROM tree"),
+                        [node], |r| r.get::<_, i64>(0),
+                    )?);
                 }
                 n
             }
@@ -224,7 +248,7 @@ impl Project {
         if office_owner_name(&filename)
             && match op {
                 "create" => c["draft"]["kind"] != "directory",
-                "rename" | "import" => src.as_ref().is_some_and(|p| p.is_file()),
+                "rename" | "import" | "copy" => src.as_ref().is_some_and(|p| p.is_file()),
                 _ => false,
             }
         {
@@ -240,11 +264,12 @@ impl Project {
         if pnode["state"] != "ok" || pnode["indexMode"] == "entryOnly" {
             return err("REPAIR_REQUIRED", "请先核对该节点状态或索引模式");
         }
-        if op == "move" {
+        if matches!(op, "move" | "copy") {
             if self.chain(&parent)?.iter().any(|x| x == &c["nodeId"]) {
-                return err("CYCLE", "不能移动到自身或后代");
+                return err("CYCLE", "不能移动或复制到自身或后代");
             }
-            if !c["beforeId"].is_null() {
+            self.check_branch_path(&parent)?;
+            if op == "move" && !c["beforeId"].is_null() {
                 let b = self.get(field(c, "beforeId")?)?;
                 if b["parentId"] != parent || b["nodeId"] == c["nodeId"] {
                     return Err(invalid());
@@ -252,13 +277,19 @@ impl Project {
             }
         }
         let base = if let Some(dir) = self.container(&parent)? {
+            if matches!(op, "move" | "copy" | "trash") {
+                self.check_branch_owner(&parent, &dir)?;
+                tag.push_str(&key(&dir)?);
+            }
             dir
         } else {
             let parent_file = self.path(&parent)?;
-            let dir = unique(
-                &parent_file.with_file_name(format!("{}.files", name(&parent_file)?)),
-                true,
-            )?;
+            let candidate = parent_file.with_file_name(format!("{}.files", name(&parent_file)?));
+            let dir = if matches!(op, "move" | "copy") {
+                self.branch_target(field(&pnode, "parentId")?, &candidate, true, None)?
+            } else {
+                unique(&candidate, true)?
+            };
             new_dir = Some(dir.clone());
             dir
         };
@@ -267,6 +298,8 @@ impl Project {
             && matches!(op, "move" | "attach" | "indexMode" | "trash");
         let to = if same {
             candidate
+        } else if matches!(op, "copy" | "move") {
+            self.branch_target(&parent, &candidate, allow, None)?
         } else {
             unique(&candidate, allow)?
         };
@@ -275,11 +308,13 @@ impl Project {
                 return err("CYCLE", "无法将文件夹导入自身或后代");
             }
             tag.push_str(&stamp(path)?);
-            if op == "move" && !same && old_parent.as_ref() != Some(&parent) {
+            if op == "copy" || (op == "move" && !same && old_parent.as_ref() != Some(&parent)) {
                 let node = field(c, "nodeId")?;
                 if self.get(node)?["container"].is_string() {
                     let from = self.container(node)?.ok_or_else(invalid)?;
-                    let dest = unique(&base.join(name(&from)?), true)?;
+                    self.check_branch_owner(node, &from)?;
+                    let dest =
+                        self.branch_target(&parent, &base.join(name(&from)?), allow, Some(&to))?;
                     tag.push_str(&stamp(&from)?);
                     paired = Some((from, dest));
                 }
@@ -327,21 +362,21 @@ impl Project {
                 );
             }
         }
-        if op == "move" {
-            if let Some((_, companion)) = &paired {
-                if indexed_target(&parent, companion)?.is_some() {
-                    return err(
-                        "NAME_CONFLICT",
-                        "伴生目录目标名称已被索引中的其他节点占用，请先核对同名节点",
-                    );
-                }
-            }
-        }
         tag.push_str(&key(&self.path(&parent)?)?);
+        let mut branch = None;
+        if op == "copy" {
+            let source = src.as_ref().ok_or_else(invalid)?;
+            let tree = copy::Branch::inspect(
+                self, field(c, "nodeId")?, source, paired.as_ref(), &mut tag,
+            )?;
+            count = Some(tree.descendants());
+            branch = Some(tree);
+        }
         let mut trash_snapshot = None;
         if op == "trash" {
             let mut starts = vec![src.as_ref().ok_or_else(invalid)?.clone()];
             if let Some((companion, _)) = &paired {
+                self.check_branch_owner(field(c, "nodeId")?, companion)?;
                 starts.push(companion.clone());
             }
             let (snapshot, actual) = actual_tree(&base, starts)?;
@@ -349,7 +384,7 @@ impl Project {
             trash_snapshot = Some(snapshot);
             let ids = self
                 .db
-                .prepare("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT n.id FROM nodes n JOIN tree ON n.parent_id=tree.id) SELECT id FROM tree")?
+                .prepare(&format!("{PRESENT_BRANCH} SELECT id FROM tree"))?
                 .query_map([field(c, "nodeId")?], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut indexed = HashSet::new();
@@ -378,7 +413,7 @@ impl Project {
             output["companionFrom"] = json!(src.as_ref().map(|p| display(&self.root, p)));
             output["companionTo"] = output["companionFrom"].clone();
         }
-        Ok(Plan {
+        let plan = Plan {
             input: c.clone(),
             source: src,
             to,
@@ -389,7 +424,8 @@ impl Project {
             unindexed,
             output,
             expires,
-        })
+        };
+        Ok((plan, branch))
     }
 
     pub fn apply(
@@ -408,9 +444,10 @@ impl Project {
         } else {
             None
         };
-        let check = || -> R<()> {
-            let current = self.plan(c, external.clone())?;
+        let check = || -> R<Option<copy::Branch>> {
+            let (current, branch) = self.plan_branch(c, external.clone())?;
             if current.stamp != plan.stamp
+                || current.source != plan.source
                 || current.to != plan.to
                 || current.paired != plan.paired
                 || current.new_dir != plan.new_dir
@@ -418,11 +455,11 @@ impl Project {
             {
                 return err("STALE_PLAN", "文件或目录已更改，请重新预览");
             }
-            Ok(())
+            Ok(branch)
         };
         check()?;
         let dest = &plan.to;
-        let creating = matches!(op, "create" | "import");
+        let creating = matches!(op, "create" | "import" | "copy");
         let mut nid = if creating {
             id()
         } else {
@@ -435,6 +472,10 @@ impl Project {
         };
         let mut staging = staging::Staging::new(&self.root)?;
         let temp = staging.path().join("item");
+        let staged_companion = staging.path().join("companion");
+        let pair = plan.paired.as_ref().map(|(source, target)| {
+            (if op == "copy" { &staged_companion } else { source }, target)
+        });
         let mut processed = 0;
         let mut copied = 0;
         let mut manifest = Vec::new();
@@ -443,8 +484,14 @@ impl Project {
             create(&temp, &c["draft"])?;
             staging.track(&temp)?;
         }
-        if let Some(src) = &external {
+        if matches!(op, "copy" | "import") {
+            let src = plan.source.as_ref().ok_or_else(invalid)?;
             let mut queue = VecDeque::from([(src.clone(), temp.clone())]);
+            if op == "copy" {
+                if let Some((source, _)) = &plan.paired {
+                    queue.push_back((source.clone(), staged_companion.clone()));
+                }
+            }
             while let Some((s, d)) = queue.pop_front() {
                 progress(processed, copied, false)?;
                 let before = stamp(&s)?;
@@ -466,7 +513,10 @@ impl Project {
                         queue.push_back((child, d.join(n)));
                     }
                 } else {
-                    let mut f = fs::File::open(&s)?;
+                    let mut f = crate::platform::open_read(&s)?;
+                    if opened_key(&f)? != key(&s)? {
+                        return err("SOURCE_CHANGED", "复制时来源已更换");
+                    }
                     staging.write_file(&d, |out| {
                         let mut buf = vec![0u8; 262144];
                         loop {
@@ -497,9 +547,12 @@ impl Project {
             plan.source.as_ref().ok_or_else(invalid)?
         };
         let source_handle = identity_handle(from)?;
-        let companion_handle = plan.paired.as_ref().map(|(p, _)| identity_handle(p)).transpose()?;
+        let companion_handle = pair.map(|(p, _)| identity_handle(p)).transpose()?;
         progress(processed, copied, true)?;
-        check()?;
+        let branch = check()?;
+        if branch.is_some() {
+            staging.verify_copy(None)?;
+        }
         let existing: Option<String> = if op == "import"
             && plan.source.as_ref().is_some_and(|source| {
                 source.is_file() && source.file_name() == dest.file_name()
@@ -555,7 +608,7 @@ impl Project {
                     return err("SOURCE_CHANGED", "移动后对象身份已变化，请核对原位置和目标");
                 }
             }
-            if let Some((a, b)) = &plan.paired {
+            if let Some((a, b)) = pair {
                 if companion_key.as_ref() != Some(&key(a)?) {
                     return err("SOURCE_CHANGED", "移动前伴生目录身份已变化");
                 }
@@ -604,7 +657,10 @@ impl Project {
                     params![n, name_key(&n), key(dir)?, parent],
                 )?;
                 }
-                if creating {
+                if let Some(tree) = branch {
+                    staging.verify_copy(Some(plan))?;
+                    tree.insert(self, plan, &nid, &parent)?;
+                } else if creating {
                     if let Some(uid) = existing {
                         Scan::reconcile_import(self, &uid, dest)?;
                     } else {
@@ -704,7 +760,7 @@ impl Project {
                 return Err(Fault(
                     "REPAIR_REQUIRED",
                     format!(
-                        "内容已写入项目内 {}，但索引更新失败。请核对磁盘与索引，避免重复创建或导入。原因是{}",
+                        "内容已写入项目内 {}，但操作未完成。请核对磁盘与索引，避免重复操作。原因是{}",
                         display(&self.root, dest),
                         e.1
                     ),
@@ -712,7 +768,7 @@ impl Project {
             }
             let mut ok = true;
             if second {
-                if let Some((a, b)) = &plan.paired {
+                if let Some((a, b)) = pair {
                     let unchanged = companion_key
                         .as_ref()
                         .is_some_and(|expected| key(b).ok().as_ref() == Some(expected));

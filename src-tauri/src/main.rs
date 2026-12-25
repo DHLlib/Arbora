@@ -1,5 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod change;
+mod associations;
+mod clipboard;
+mod launch;
+mod shell_menu;
 mod directory;
 mod disk;
 #[cfg_attr(windows, path = "platform/windows.rs")]
@@ -18,5 +22,8 @@ mod platform_tests;
 mod scan;
 mod service;
 fn main() {
+    if launch::forward() {
+        return;
+    }
     service::run()
 }

@@ -60,7 +60,10 @@ impl Project {
             "SELECT o.id,n.id,json_extract(o.steps_json,'$.to')
              FROM operations o JOIN nodes n ON n.file_key=json_extract(o.steps_json,'$.fromKey')
              WHERE o.phase IN ('prepared','diskApplied','needsRepair') AND o.phase='needsRepair'
-             AND json_extract(o.steps_json,'$.op') IN ('create','import')
+             AND (json_extract(o.steps_json,'$.op') IN ('create','import')
+               OR (json_extract(o.steps_json,'$.op')='copy' AND n.kind!='directory'
+                   AND json_type(o.steps_json,'$.companionKey')='null'
+                   AND json_type(o.steps_json,'$.companionFrom')='null'))
              AND n.parent_id=json_extract(o.steps_json,'$.parentId')
              AND n.state='ok' AND n.scan='complete'",
         )?;
@@ -207,7 +210,7 @@ impl Project {
                 }
             }
         }
-        let published = matches!(log["op"].as_str(), Some("create" | "import"));
+        let published = matches!(log["op"].as_str(), Some("create" | "import" | "copy"));
         let message = if log["op"] == "trash" {
             if uuid::Uuid::parse_str(job).is_ok() {
                 if let (Some(from), Some(_)) = (
@@ -231,7 +234,16 @@ impl Project {
             } else {
                 "回收中断，请检查原位置、暂存目录与回收站。不要覆盖同名文件。若已手动移回原件，请重新打开项目"
             }
-        } else if let Some(draft) = self.staged_draft(log).filter(|_| published) {
+        } else if log["op"] == "copy" {
+            // A scan can rediscover a file but cannot prove that a directory's
+            // nested associations, index modes and descriptions survived.
+            for (item, identity) in [("item", "fromKey"), ("companion", "companionKey")] {
+                if let Some(draft) = self.staged_draft(log, item, identity) {
+                    paths.push(draft);
+                }
+            }
+            "复制中断，原件未移动。请核对目标和暂存位置，检查伴生目录关联、索引模式与描述，避免重复复制"
+        } else if let Some(draft) = self.staged_draft(log, "item", "fromKey").filter(|_| published) {
             paths.push(draft);
             "发布前操作中断。请核对暂存目录中的 item 与目标位置，避免覆盖已有内容"
         } else if published {
@@ -266,7 +278,7 @@ impl Project {
         Ok(())
     }
 
-    fn staged_draft(&self, log: &V) -> Option<String> {
+    fn staged_draft(&self, log: &V, item: &str, identity: &str) -> Option<String> {
         let folder = log["staging"].as_str()?;
         let suffix = folder.strip_prefix(".filemind-stage-")?;
         if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -276,7 +288,7 @@ impl Project {
         if !normal(&path).ok()?.is_dir() || fs::canonicalize(&path).ok()? != path {
             return None;
         }
-        (key(&path.join("item")).ok()? == log["fromKey"].as_str()?)
-            .then(|| format!("{folder}/item"))
+        (key(&path.join(item)).ok()? == log[identity].as_str()?)
+            .then(|| format!("{folder}/{item}"))
     }
 }

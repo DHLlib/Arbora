@@ -322,3 +322,65 @@ fn import_index_failure_preserves_public_tree_source_and_external_writes() {
     );
     assert!(!source.join("外部新增.txt").exists());
 }
+
+#[test]
+fn interrupted_copy_reports_unpublished_companion_even_after_a_scan() {
+    let Fixture { project: p, temp } = fixture();
+    let doc = create(
+        &p,
+        &p.rid,
+        json!({"kind":"text","title":"文件","text":"原件"}),
+    );
+    let note = create(
+        &p,
+        &doc,
+        json!({"kind":"text","title":"笔记","text":"正文"}),
+    );
+    let target = create(&p, &p.rid, json!({"kind":"directory","title":"目标"}));
+    let plan = p
+        .plan(
+            &json!({"op":"copy","nodeId":doc,"parentId":target,"conflict":"fail"}),
+            None,
+        )
+        .unwrap();
+    let job = id();
+    ON_PUBLISH.set(Some(|dest| {
+        fs::write(dest.with_file_name("文件.txt.files"), "其他程序写入").unwrap();
+    }));
+    assert_repair_required(
+        p.apply(&plan, &job, |_, _, _| Ok(())),
+        "partial publication",
+    );
+    let raw: String =
+        p.db.query_row(
+            "SELECT steps_json FROM operations WHERE id=?",
+            [&job],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let log: V = serde_json::from_str(&raw).unwrap();
+    assert!(operations::known_steps(&log));
+    let staged = format!("{}/companion", log["staging"].as_str().unwrap());
+    drop(p);
+    let (p, mut scan) = Project::open_with_scan(&temp.path().join("隔离项目"), false).unwrap();
+    while !scan.done() {
+        scan.batch(&p, false, |_| Ok(())).unwrap();
+    }
+    assert_eq!(operation_phase(&p, &job).as_deref(), Some("needsRepair"));
+    assert!(p
+        .issues_page(&json!({"limit":100}))
+        .unwrap()
+        .to_string()
+        .contains(&staged));
+    assert_eq!(
+        fs::read_to_string(p.root.join(staged).join("笔记.txt")).unwrap(),
+        "正文"
+    );
+    assert_eq!(fs::read_to_string(p.path(&note).unwrap()).unwrap(), "正文");
+    assert_eq!(fs::read_to_string(p.path(&doc).unwrap()).unwrap(), "原件");
+    assert_eq!(fs::read_to_string(&plan.to).unwrap(), "原件");
+    assert_eq!(
+        fs::read_to_string(&plan.paired.unwrap().1).unwrap(),
+        "其他程序写入"
+    );
+}

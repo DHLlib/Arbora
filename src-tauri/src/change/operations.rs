@@ -129,7 +129,7 @@ pub(super) fn known_steps(log: &V) -> bool {
                         + usize::from(fields.contains_key("recycled"))
         }
         Some(op) => {
-            let publication = matches!(op.as_str(), Some("create" | "import"));
+            let publication = matches!(op.as_str(), Some("create" | "import" | "copy"));
             paths
                 && identity
                 && text("parentId")

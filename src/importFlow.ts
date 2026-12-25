@@ -60,8 +60,12 @@ export function plannedFolder(target: ImportTarget, plan: Plan) {
   const folder = parts.join('/')
   const companion = plan.companionTo?.replaceAll('\\', '/')
   if (target.createCompanion) parts.pop()
-  if (plan.op !== 'import' || !file || parts.join('/') !== target.folder ||
-    (target.createCompanion ? !folder || folder !== companion : !!companion)) {
+  // A move or copy may also carry the source file's own companion.
+  const paired = !!plan.companionFrom && (plan.op === 'move' || plan.op === 'copy')
+  if (!['import','move','copy'].includes(plan.op) || !file || parts.join('/') !== target.folder ||
+    (target.createCompanion && !folder) ||
+    (paired ? !companion || companion.split('/').slice(0,-1).join('/') !== folder :
+      target.createCompanion ? folder !== companion : !!companion)) {
     throw Error('导入位置已改变，请核对目标后再导入')
   }
   return folder

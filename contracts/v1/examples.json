@@ -557,5 +557,34 @@
         ]
       }
     }
+  },
+  {
+    "command": "shell_menu_get",
+    "args": { "request": { "apiVersion": 1, "requestId": "req-16", "data": {} } },
+    "resolve": { "apiVersion": 1, "requestId": "req-16", "data": { "supported": true, "enabled": false, "needsRepair": false } }
+  },
+  {
+    "command": "shell_menu_set",
+    "args": { "request": { "apiVersion": 1, "requestId": "req-17", "data": { "enabled": true } } },
+    "resolve": { "apiVersion": 1, "requestId": "req-17", "data": { "supported": true, "enabled": true, "needsRepair": false } }
+  },
+  {
+    "event": "fm:launch",
+    "payload": { "apiVersion": 1, "data": {} }
+  },
+  {
+    "command": "project_launch",
+    "args": { "request": { "apiVersion": 1, "requestId": "req-18", "data": {} } },
+    "resolve": { "apiVersion": 1, "requestId": "req-18", "data": { "sessionId": "s2", "nodeId": "dir", "project": null, "warning": null } }
+  },
+  {
+    "command": "clipboard_write",
+    "args": { "request": { "apiVersion": 1, "requestId": "req-19", "data": { "sessionId": "s2", "nodeIds": ["dir"], "text": true } } },
+    "resolve": { "apiVersion": 1, "requestId": "req-19", "data": { "nodeIds": ["dir"], "system": true } }
+  },
+  {
+    "command": "clipboard_read",
+    "args": { "request": { "apiVersion": 1, "requestId": "req-20", "data": { "sessionId": "s2" } } },
+    "resolve": { "apiVersion": 1, "requestId": "req-20", "data": { "nodes": [], "sources": [] } }
   }
 ]

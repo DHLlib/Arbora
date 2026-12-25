@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import {computed, onUnmounted, ref, watch} from 'vue'
-import {AlertCircle, ExternalLink, File, FileSpreadsheet, FileText, Image as ImageIcon, Link2, LoaderCircle, Minus, Presentation} from 'lucide-vue-next'
+import {
+  AlertCircle, BookOpen, ExternalLink, File, FileArchive, FileAudio, FileSpreadsheet,
+  FileText, FileVideo, Folder, Image as ImageIcon, Link2, LoaderCircle, MapPin, Minus, Presentation,
+} from 'lucide-vue-next'
+import {fileType, type FileType} from './fileAssociations'
 import {call, useMind} from './store'
 import type {NodeView} from '../contracts/v1/ipc'
 
@@ -13,29 +17,33 @@ const address = ref('')
 const imageUrl = ref('')
 let requestSequence = 0
 
-const extension = computed(() => props.node.name.match(/\.[^.]+$/)?.[0].toLowerCase() ?? '')
-// Mirror the native node_open allowlist for generic files.
-const canOpen = computed(() => props.node.kind !== 'file' || /\.(pdf|csv)$/.test(props.node.name))
+const types = {
+  docx: ['Word 文档', FileText],
+  xlsx: ['Excel 表格', FileSpreadsheet],
+  pptx: ['PowerPoint 演示', Presentation],
+  image: ['图片', ImageIcon],
+  url: ['网址', Link2],
+  directory: ['文件夹', Folder],
+  video: ['视频', FileVideo],
+  audio: ['音频', FileAudio],
+  archive: ['压缩包', FileArchive],
+  pdf: ['PDF 文档', FileText],
+  document: ['文档', FileText],
+  spreadsheet: ['电子表格', FileSpreadsheet],
+  presentation: ['演示文稿', Presentation],
+  text: ['文本', FileText],
+  ebook: ['电子书', BookOpen],
+} as const satisfies Record<FileType | Exclude<NodeView['kind'], 'file'>, readonly [string, typeof File]>
+
+// Classification changes the summary only. Preview and URL validation use the native kind.
+const type = computed(() => props.node.kind === 'file' ? fileType(props.node.name) : props.node.kind)
+const canOpen = computed(() => type.value !== undefined)
+const kindIcon = computed(() => type.value ? types[type.value][1] : File)
 const typeName = computed(() => {
-  switch (props.node.kind) {
-    case 'docx': return 'Word 文档'
-    case 'xlsx': return 'Excel 表格'
-    case 'pptx': return 'PowerPoint 演示'
-    case 'image': return '图片'
-    case 'url': return '网址'
-    case 'directory': return '文件夹'
-    default: return extension.value ? `${extension.value.slice(1).toUpperCase()} 文件` : '文件'
-  }
-})
-const kindIcon = computed(() => {
-  switch (props.node.kind) {
-    case 'docx': return FileText
-    case 'xlsx': return FileSpreadsheet
-    case 'pptx': return Presentation
-    case 'image': return ImageIcon
-    case 'url': return Link2
-    default: return File
-  }
+  const ext = props.node.name.match(/\.([a-z0-9]{1,10})$/i)?.[1].toUpperCase()
+  if (!type.value) return ext ? `${ext} 文件` : '文件'
+  const label = types[type.value][0]
+  return props.node.kind === 'file' && ext && type.value !== 'pdf' ? `${ext} ${label}` : label
 })
 const status = computed(() => {
   if (loading.value) return props.node.kind === 'image' ? '正在生成预览…' : '正在读取…'
@@ -82,8 +90,9 @@ function imageError() {
   imageUrl.value = ''
   error.value = '无法显示图片预览'
 }
-async function systemOpen() {
-  await store.guard(() => call('node_open', {...store.target(props.node.nodeId), action: 'open'}))
+async function fileAction() {
+  const action = canOpen.value ? 'open' : 'reveal'
+  await store.guard(() => call('node_open', {...store.target(props.node.nodeId), action}))
 }
 
 watch([() => props.node.nodeId, () => props.node.kind, () => props.node.state, () => props.node.version],
@@ -96,7 +105,8 @@ onUnmounted(() => { requestSequence++ })
     <header>
       <span class="type-icon" aria-hidden="true"><component :is="kindIcon"/></span>
       <span class="file-name" :title="node.name">{{ node.name }}</span>
-      <button v-if="canOpen" type="button" title="用系统程序打开" aria-label="用系统程序打开" @click="systemOpen"><ExternalLink/></button>
+      <button v-if="canOpen" type="button" title="用系统程序打开" aria-label="用系统程序打开" @click="fileAction"><ExternalLink/></button>
+      <button v-else type="button" title="定位文件" aria-label="定位文件" @click="fileAction"><MapPin/>定位</button>
       <button type="button" title="收起 (Esc)" aria-label="收起文件卡片" @click="emit('close')"><Minus/></button>
     </header>
 
@@ -117,7 +127,7 @@ onUnmounted(() => { requestSequence++ })
       <component :is="kindIcon" class="summary-icon"/>
       <strong>{{ typeName }}</strong>
       <span class="summary-name">{{ node.name }}</span>
-      <small v-if="!canOpen">可右键节点，选择「定位文件」查看</small>
+      <small v-if="!canOpen">为安全起见，此文件仅支持定位</small>
     </div>
 
     <footer>

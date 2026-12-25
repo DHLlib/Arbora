@@ -91,6 +91,7 @@ export type Title =
   | { titleMode: 'auto' }
   | { titleMode: 'custom'; title: string }
 export type ConflictPolicy = 'fail' | 'keepBoth'
+export interface ShellMenuState { supported: boolean; enabled: boolean; needsRepair: boolean }
 
 // 每个意图只作用于一个顶层对象。来源由原生选择器或拖放事件授予。
 export type Change =
@@ -99,6 +100,7 @@ export type Change =
   /** 仅 newName 决定磁盘名称。v1 的 title 原样回传，改名保留旧标题。 */
   | { op: 'rename'; nodeId: Id; newName: string; title: Title; conflict: ConflictPolicy }
   | { op: 'move'; nodeId: Id; parentId: Id; beforeId: Id | null; conflict: ConflictPolicy }
+  | { op: 'copy'; nodeId: Id; parentId: Id; conflict: ConflictPolicy }
   | { op: 'trash'; nodeId: Id }
   | { op: 'attach'; nodeId: Id; directoryId: Id }
   | { op: 'relink'; nodeId: Id; part: 'self' | 'container'; sourceId: Id }
@@ -172,6 +174,11 @@ type Empty = Record<string, never>
 type NodeResult = Snapshot & { node: NodeView }
 
 export interface Commands {
+  shell_menu_get: Call<Empty, ShellMenuState>
+  shell_menu_set: Call<{ enabled: boolean }, ShellMenuState>
+  project_launch: Call<Empty, (Target & { project: Project | null; warning: string | null }) | null>
+  clipboard_write: Call<Session & { nodeIds: Id[]; text: boolean }, { nodeIds: Id[]; system: boolean }>
+  clipboard_read: Call<Session, { nodes: NodeView[]; sources: Source[] }>
   sources_pick: Call<{ kind: 'folder' | 'file' | 'any'; multiple: boolean }, { sources: Source[] }>
   project_preview: Call<{ sourceId: Id }, ProjectPreview>
   project_open: Call<{ previewId: Id; mode: OpenMode }, Project>
@@ -213,6 +220,7 @@ export type Invoke = <C extends Command>(command: C, args: Args<NoInfer<C>>) => 
 
 // 事件名是 Tauri 的通道名，值是 event.payload 的结构。
 export interface Events {
+  'fm:launch': Empty
   'fm:sources-dropped': { sources: Source[]; position?: { x: number; y: number } }
   'fm:tree-changed': Session & Snapshot & {
     origin: 'user' | 'external' | 'recovery'

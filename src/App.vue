@@ -2,18 +2,21 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  AlertTriangle, ArrowLeft, Check, ChevronRight, File, Pencil,
+  AlertTriangle, ArrowLeft, Check, ChevronRight, File, Pencil, Copy, Scissors, ClipboardPaste, CopyCheck,
   FileText, Folder, FolderOpen, FolderPlus, Image, Import, Link2, LoaderCircle,
   MapPin, Plus, RefreshCw, Save, Search, Settings, Trash2, X, Info,
 } from 'lucide-vue-next'
 import MapCanvas from './MapCanvas.vue'
 import DirectoryDescription from './DirectoryDescription.vue'
 import DirectoryStatus from './DirectoryStatus.vue'
+import ShellMenuSettings from './ShellMenuSettings.vue'
+import TransferReview from './TransferReview.vue'
+import { useTransfers } from './transfers'
 import { useNodeSearch } from './nodeSearch'
 import { importChange, importFailure, importTarget, plannedFolder, uniqueSources, type ImportProblem, type ImportTarget } from './importFlow'
 import './searchImport.scss'
 import { kinds } from './nodeKinds'
-import { call, native, useMind } from './store'
+import { call, native, on, useMind } from './store'
 import type {
   Appearance, Change, DocumentValue, Draft, IndexMode, NodeView, Page, Plan,
   RecentProject, Source, Theme,
@@ -34,12 +37,23 @@ const openError = ref('')
 const closing = ref(false)
 const navigating = ref(false)
 const recentProjects = ref<RecentProject[]>([])
-const modal = ref<'details' | 'import' | 'rename' | 'attach' | 'confirm' | 'settings'>()
+const modal = ref<'details' | 'import' | 'rename' | 'attach' | 'confirm' | 'settings' | 'transfer'>()
 const plan = ref<Plan>()
 const unindexed = ref<string[]>([])
 const trashAck = ref(false)
 const allowProjectBin = ref(true)
 const busy = ref(false)
+const multiple = computed(() => store.selection.length > 1)
+const transfers = useTransfers(async id => {
+  const visible = await store.locate(id)
+  await nextTick()
+  await map.value?.focus(visible)
+})
+const { review, preparing, running } = transfers
+watch(review, value => {
+  if (value) modal.value = 'transfer'
+  else if (modal.value === 'transfer') modal.value = undefined
+}, { flush: 'sync' })
 const syncing = ref('')
 const batch = ref<{ target: ImportTarget; sources: Source[]; dropped: boolean }>()
 const importError = ref<ImportProblem>()
@@ -108,6 +122,7 @@ function canLeaveDetails() {
   return !drafts.length || window.confirm(`${drafts.join('和')}尚未保存，放弃修改吗？`)
 }
 function closeModal() {
+  if (review.value) { transfers.cancel(); return }
   if (busy.value || !canLeaveDetails()) return
   modal.value = undefined
   batch.value = undefined
@@ -164,7 +179,8 @@ watch(() => store.project?.sessionId, id => {
 async function showMenu(node: NodeView | undefined, x: number, y: number) {
   if (modal.value || map.value?.editing) return
   cancelSearch()
-  if (node) store.selectedId = node.nodeId
+  if (node && !store.selectedIds.has(node.nodeId)) store.selectedId = node.nodeId
+  if (!node) store.selectMany([])
   menu.value = { node, x, y, anchor: { x, y } }
   await nextTick()
   if (!menu.value || !menuEl.value) return
@@ -206,7 +222,7 @@ function resolveTarget(id: string) {
 async function chooseImport(kind: 'file' | 'folder') {
   if (busy.value || picking.value || navigating.value || closing.value || modal.value || !store.project) return
   const session = store.session.sessionId
-  const parentId = store.selectedId
+  const parentId = store.selectedId || store.project.root.nodeId
   picking.value = true
   try {
     if (map.value && !await map.value.prepareNavigate()) return
@@ -362,6 +378,8 @@ function changeIndexMode(event: Event) {
   if (mode !== node.indexMode) void showChange({ op: 'indexMode', nodeId: node.nodeId, mode })
 }
 function requestTrash() {
+  menu.value = undefined
+  if (multiple.value) return void fileAction('trash')
   const node = store.selected
   if (node?.parentId) void showChange({ op: 'trash', nodeId: node.nodeId })
 }
@@ -428,14 +446,38 @@ async function saveContent() {
 }
 async function openSelected(action: 'open' | 'reveal') {
   const node = store.selected
-  if (!node || (action === 'open' && node.kind !== 'directory')) return
+  if (!node || selectionGone.value) return
   await store.guard(() => call('node_open', { ...store.target(node.nodeId), action }))
 }
 async function moveNode(node: NodeView, destination: NodeView) {
+  if (multiple.value && store.selectedIds.has(node.nodeId)) return fileAction('move', destination)
   await showChange({
     op: 'move', nodeId: node.nodeId, parentId: destination.nodeId,
     beforeId: null, conflict: 'fail',
   })
+}
+type FileAction = 'copy' | 'cut' | 'path' | 'paste' | 'move' | 'trash'
+async function fileAction(action: FileAction, destination?: NodeView) {
+  menu.value = undefined
+  if (!store.project || modal.value || busy.value || closing.value || picking.value || navigating.value ||
+      map.value?.editing || selectionGone.value) return
+  map.value?.cancelClick()
+  busy.value = true
+  try {
+    if (action === 'paste') {
+      if (multiple.value || !store.selected) return store.say('请选择一个粘贴位置')
+      await transfers.paste(store.selected)
+    } else if (action === 'move' || action === 'trash') {
+      await transfers.prepare(action, destination)
+    } else await transfers.copySelection(action)
+  } catch (error) { store.report(error) }
+  finally { busy.value = false }
+}
+async function confirmTransfer() {
+  if (busy.value) return
+  busy.value = true
+  try { await transfers.confirm() }
+  finally { busy.value = false }
 }
 function cancelSearch(refocus = false) {
   query.value = ''
@@ -533,12 +575,44 @@ function cancelJob() {
 }
 function keydown(event: KeyboardEvent) {
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (review.value) {
+    if (event.key === 'Escape') transfers.cancel()
+    return
+  }
   if (!modal.value && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
     event.preventDefault()
     searchInput.value?.focus()
     return
   }
   if (map.value?.editing && !modal.value) return
+  if (store.project && !modal.value && !busy.value && !picking.value && !navigating.value && !event.altKey &&
+      !(event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable]'))) {
+    const cmd = event.ctrlKey || event.metaKey
+    const key = event.key.toLowerCase()
+    if (cmd && ['a','c','x','v'].includes(key) && (!event.shiftKey || key === 'c')) {
+      event.preventDefault()
+      if (event.repeat) return
+      map.value?.cancelClick()
+      if (key === 'a') {
+        menu.value = undefined
+        store.selectMany([...store.nodes.values()].filter(n => n.parentId).map(n => n.nodeId))
+      } else void fileAction(key === 'c' ? event.shiftKey ? 'path' : 'copy' : key === 'x' ? 'cut' : 'paste')
+      return
+    }
+    if (!cmd && !event.shiftKey && (key === 'delete' || key === 'f2')) {
+      event.preventDefault()
+      if (event.repeat || selectionGone.value || !store.selection.length) return
+      menu.value = undefined
+      map.value?.cancelClick()
+      if (key === 'delete') requestTrash()
+      else if (!multiple.value) rename()
+      return
+    }
+    if (key === 'escape' && !menu.value && !query.value) {
+      transfers.clearCut()
+      store.selectMany([])
+    }
+  }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
     event.preventDefault()
     if (busy.value || description.value?.saving || selectionGone.value) return
@@ -550,6 +624,33 @@ function keydown(event: KeyboardEvent) {
     if (modal.value) closeModal()
     else if (query.value) cancelSearch(true)
   }
+}
+let launchChain = Promise.resolve()
+function queueLaunch() {
+  launchChain = launchChain.then(() => store.guard(async () => {
+    const initial = !store.project
+    if (initial) { opening.value = true; openError.value = '' }
+    try {
+      const r = await call('project_launch', {})
+      if (!r) return
+      if (r.project && !store.project) {
+        store.start(r.project)
+        await nextTick()
+        map.value?.fit()
+      }
+      if (store.session.sessionId !== r.sessionId) return
+      if (modal.value || busy.value || picking.value || closing.value || navigating.value || batch.value) {
+        store.say('请先完成当前操作，再从资源管理器打开目录')
+        return
+      }
+      cancelSearch()
+      await locate(r.nodeId)
+      if (r.warning) store.say(r.warning)
+    } catch (e: any) {
+      if (initial) openError.value = e?.message ?? String(e)
+      else store.report(e)
+    } finally { if (initial) opening.value = false }
+  }))
 }
 watch(modal, (next, previous) => {
   if (previous === 'details' && next !== 'details') {
@@ -596,8 +697,9 @@ onMounted(() => {
     if (!store.project || !map.value) return store.say('请先打开项目，再把文件拖到画布上')
     if (!sources.length) return store.say('无法读取拖入的来源，请检查文件和访问权限')
     if (batch.value || picking.value) return store.say('请先处理当前导入，再拖入新来源')
-    map.value.stage(sources, position)
+    if (!busy.value && !modal.value) map.value.stage(sources, position)
   })
+  if (native) void on('fm:launch', queueLaunch).then(queueLaunch).catch(store.report)
 })
 onUnmounted(() => {
   window.removeEventListener('keydown', refreshKey, true)
@@ -649,8 +751,8 @@ onUnmounted(() => {
           </div>
         </div>
         <nav class="top-actions">
-          <button title="选择文件导入" @click="chooseImport('file')"><Import/></button>
-          <button title="选择文件夹导入" @click="chooseImport('folder')"><FolderPlus/></button>
+          <button title="选择文件导入" :disabled="multiple" @click="chooseImport('file')"><Import/></button>
+          <button title="选择文件夹导入" :disabled="multiple" @click="chooseImport('folder')"><FolderPlus/></button>
           <div class="refresh-actions">
             <button class="sync-button" :title="scanning ? '正在刷新' : '刷新 · '+scope+' (F5)'" aria-label="刷新" aria-keyshortcuts="F5"
               :disabled="!canRefresh" @click="sync"><RefreshCw :class="{spin:scanning}"/></button>
@@ -658,13 +760,14 @@ onUnmounted(() => {
               :scanning="scanning" @locate="locate" />
           </div>
           <button title="打开项目回收站" :disabled="map?.editing" @click="openProjectBin"><Trash2/></button>
-          <button title="外观设置" :disabled="map?.editing" @click="modal='settings'"><Settings/></button>
+          <button title="设置" :disabled="map?.editing" @click="modal='settings'"><Settings/></button>
 
         </nav>
       </template>
+      <button v-else class="home-settings" title="设置" :disabled="opening" @click="modal='settings'"><Settings :size="18"/></button>
     </header>
 
-    <section v-if="!store.project" class="welcome">
+    <section v-if="!store.project" class="welcome" :inert="!!modal">
       <div class="welcome-art" aria-hidden="true">
         <span class="art-root"><Folder/></span><i class="line one"/><i class="line two"/><i class="line three"/>
         <span class="art-node n1"><FileText/></span><span class="art-node n2"><Image/></span><span class="art-node n3"><Link2/></span>
@@ -692,8 +795,15 @@ onUnmounted(() => {
     <section v-else class="workspace" :aria-busy="scanning" :inert="!!modal || busy">
       <div class="map-wrap">
         <div class="map-heading">
-          <div><span class="live-dot"/>思维导图</div>
-          <button class="primary small" :disabled="map?.editing" @click="add()"><Plus/>添加子节点</button>
+          <div v-if="multiple" class="selection-strip" role="toolbar" aria-label="批量操作">
+            <b>已选 {{ store.selection.length }} 项</b>
+            <button title="复制" @click="fileAction('copy')"><Copy/></button>
+            <button title="剪切" @click="fileAction('cut')"><Scissors/></button>
+            <button title="移入回收站" @click="requestTrash"><Trash2/></button>
+            <button title="取消选择" @click="store.selectMany([])"><X/></button>
+          </div>
+          <div v-else title="拖动空白处框选，按住空格拖动或用中键平移"><span class="live-dot"/>思维导图</div>
+          <button v-if="!multiple" class="primary small" :disabled="map?.editing" @click="add()"><Plus/>添加子节点</button>
         </div>
         <MapCanvas ref="map" :connecting="connecting" @move="moveNode" @connect="connectSource" @menu="showMenu"/>
       </div>
@@ -703,18 +813,30 @@ onUnmounted(() => {
     <div v-if="menu" ref="menuEl" class="node-menu" role="menu" :aria-label="menu.node?'节点操作':'暂存新建项'"
       :style="{left:menu.x+'px',top:menu.y+'px'}" @contextmenu.prevent
       @keydown.down.prevent="stepMenu(1)" @keydown.up.prevent="stepMenu(-1)" @keydown.tab="menu=undefined">
-      <div v-if="menu.node" :title="menu.node.name">新增到 <b>{{ menu.node.name }}</b></div>
+      <div v-if="multiple"><b>已选 {{ store.selection.length }} 项</b></div>
+      <div v-else-if="menu.node" :title="menu.node.name">新增到 <b>{{ menu.node.name }}</b></div>
       <div v-else>暂存新建项</div>
+      <template v-if="!multiple">
       <button v-for="kind in kinds" :key="kind.id" role="menuitem" :data-kind="kind.id" @click="addFromMenu(kind.id)">
         <component :is="kind.icon"/>{{ kind.name }}<small v-if="kind.ext">{{ kind.ext.slice(1).toUpperCase() }}</small>
       </button>
+      <hr>
+      </template>
+      <template v-if="menu.node?.parentId">
+        <button role="menuitem" class="menu-copy" @click="fileAction('copy')"><Copy/>复制<small>{{ modifier }}+C</small></button>
+        <button role="menuitem" class="menu-cut" @click="fileAction('cut')"><Scissors/>剪切<small>{{ modifier }}+X</small></button>
+      </template>
+      <button v-if="!multiple" role="menuitem" class="menu-paste" @click="fileAction('paste')"><ClipboardPaste/>{{ menu.node ? '粘贴到此节点' : '粘贴到根目录' }}<small>{{ modifier }}+V</small></button>
+      <button v-if="menu.node" role="menuitem" class="menu-path" @click="fileAction('path')"><CopyCheck/>复制路径<small>{{ modifier }}+⇧+C</small></button>
       <template v-if="menu.node">
       <hr>
+      <template v-if="!multiple">
       <button role="menuitem" class="node-details" @click="details(menu.node)"><Info/>节点详情</button>
       <button v-if="menu.node.kind==='directory'" role="menuitem" @click="menu=undefined;openSelected('open')"><FolderOpen/>打开文件夹</button>
       <button role="menuitem" @click="menu=undefined;openSelected('reveal')"><MapPin/>定位文件</button>
-      <button v-if="menu.node.parentId" role="menuitem" @click="menu=undefined;rename()"><Pencil/>重命名</button>
-      <button v-if="menu.node.parentId" role="menuitem" class="menu-trash" @click="menu=undefined;requestTrash()"><Trash2/>移入回收站</button>
+      <button v-if="menu.node.parentId" role="menuitem" @click="menu=undefined;rename()"><Pencil/>重命名<small>F2</small></button>
+      </template>
+      <button v-if="menu.node.parentId" role="menuitem" class="menu-trash" @click="requestTrash()"><Trash2/>移入回收站<small>Del</small></button>
       </template>
     </div>
     <div v-if="store.job" class="job-card">
@@ -723,7 +845,9 @@ onUnmounted(() => {
     </div>
     <Transition name="toast"><div v-if="store.toast" class="toast" role="status"><Info/>{{ store.toast }}</div></Transition>
 
-    <div v-if="modal" class="modal-backdrop" @mousedown.self="closeModal">
+    <TransferReview v-if="review" :review="review" :preparing="preparing" :running="running"
+      @submit="confirmTransfer" @cancel="transfers.cancel"/>
+    <div v-else-if="modal" class="modal-backdrop" @mousedown.self="closeModal">
       <section class="modal" role="dialog" aria-modal="true">
         <button class="modal-close" aria-label="关闭" :disabled="busy || description?.saving" @click="closeModal"><X/></button>
         <template v-if="selectionGone && (modal==='details' || modal==='rename' || modal==='attach')">
@@ -836,13 +960,14 @@ onUnmounted(() => {
         </template>
 
         <template v-else-if="modal==='settings'">
-          <p class="eyebrow">APPEARANCE</p><h2>外观设置</h2>
+          <p class="eyebrow">FILEMIND</p><h2>设置</h2>
           <label class="field-label">系统配色</label>
           <div class="theme-grid"><button v-for="theme in (['system','light','dark','forest'] as Theme[])" :key="theme" :class="['theme-'+theme,{selected:store.appearance.theme===theme}]" @click="setAppearance(theme)"><i/><span>{{ {system:'跟随系统',light:'明亮',dark:'深色',forest:'森林'}[theme] }}</span><Check v-if="store.appearance.theme===theme"/></button></div>
           <template v-if="windowTransparency">
             <label class="field-label" for="opacity">背景不透明度 <b>{{ Math.round(store.appearance.backgroundOpacity*100) }}%</b></label>
             <input id="opacity" class="opacity-range" type="range" min="0.55" max="1" step="0.05" :value="store.appearance.backgroundOpacity" @change="setAppearance(store.appearance.theme,Number(($event.target as HTMLInputElement).value))">
           </template>
+          <ShellMenuSettings/>
         </template>
 
         <div v-if="descriptionNode" class="detail-description" :inert="busy || dirty">
