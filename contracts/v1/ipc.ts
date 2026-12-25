@@ -55,6 +55,8 @@ export interface Project extends Session, Snapshot {
   activeJobIds: Id[]
   firstPage?: Page<NodeView>
   issueCount: number
+  /** 当前缺失的主体和伴生目录数量，不计入待处理告警。 */
+  missingCount?: number
 }
 export interface Source {
   sourceId: Id
@@ -196,7 +198,8 @@ export interface Commands {
   job_get: Call<JobRef, Job>
   job_cancel: Call<JobRef, Job>
   sync_scan: Call<Target, JobRef>
-  issues_list: Call<Session & PageQuery, Page<Issue>>
+  /** 默认只列出待处理问题。缺失项按需另查，使用独立游标。 */
+  issues_list: Call<Session & PageQuery & { filter?: 'active' | 'missing' }, Page<Issue>>
   issue_ignore: Call<Session & { issueId: Id }, Snapshot>
   appearance_get: Call<Empty, Appearance>
   appearance_set: Call<{ expectedVersion: Revision; theme: Theme; backgroundOpacity: number }, Appearance>

@@ -339,12 +339,14 @@ fn offline_deletions_are_filtered_before_first_page_count_and_pagination() {
     let (p, scan) = Project::open_with_scan(root, false).unwrap();
     assert!(scan.done());
     assert_eq!(p.get(&p.rid).unwrap()["childCount"], 2);
-    for issue in page_issue_ids(&p) {
-        p.ignore_issue(&issue).unwrap();
-    }
+    assert_eq!(p.issue_counts().unwrap(), (0, 2));
+    assert!(page_issue_ids(&p).is_empty());
     for search in [true, false] {
         let mut request = json!({"nodeId":p.rid,"query":".txt","limit":1,"cursor":null});
         let first = p.page(&request, search).unwrap();
+        if search {
+            assert_eq!(first["coverage"]["issues"], 0);
+        }
         assert_eq!(first["items"][0]["name"], "b.txt");
         request["cursor"] = first["nextCursor"].clone();
         let second = p.page(&request, search).unwrap();
@@ -372,6 +374,8 @@ fn removed_branch_hides_descendants_and_restoring_it_rechecks_its_contents() {
     let rev = p.rev().unwrap();
     assert!(matches!(p.open_path(&gone), Err(Fault("NOT_FOUND", _))));
     assert!(p.rev().unwrap() > rev);
+    assert_eq!(p.issue_counts().unwrap(), (0, 1));
+    assert!(page_issue_ids(&p).is_empty());
     assert_eq!(p.get(&p.rid).unwrap()["childCount"], 0);
     let request = json!({"nodeId":nested,"query":".txt","limit":100,"cursor":null});
     for search in [false, true] {
@@ -406,6 +410,8 @@ fn missing_companion_hides_children_but_not_the_existing_document() {
     assert_eq!(child["items"][0]["relativePath"], ["notes", "child.txt"].join(std::path::MAIN_SEPARATOR_STR));
     fs::remove_dir_all(&companion).unwrap();
     complete(&p, Scan::changes(&p, &HashSet::from([p.root.clone()])).unwrap());
+    assert_eq!(p.issue_counts().unwrap(), (0, 1));
+    assert!(page_issue_ids(&p).is_empty());
     assert_eq!(p.get(&p.rid).unwrap()["childCount"], 1);
     for search in [false, true] {
         let page = p.page(&request, search).unwrap();
@@ -525,15 +531,6 @@ fn reopening_shows_only_the_root_and_its_direct_children() {
     assert_eq!(first, "first");
 }
 
-fn active_issue_count(p: &Project) -> i64 {
-    p.db.query_row(
-        "SELECT count(*) FROM issues WHERE ignored=0",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
 fn page_issue_ids(p: &Project) -> Vec<String> {
     let page = p
         .issues_page(&json!({"cursor":null,"limit":100}))
@@ -547,7 +544,7 @@ fn page_issue_ids(p: &Project) -> Vec<String> {
 }
 
 #[test]
-fn ignored_missing_stays_silent_until_resolved_and_alerts_again_when_missing_again() {
+fn missing_is_one_silent_record_until_the_file_reappears() {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("root");
     fs::create_dir(&root).unwrap();
@@ -567,15 +564,13 @@ fn ignored_missing_stays_silent_until_resolved_and_alerts_again_when_missing_aga
     let parked = dir.path().join("parked.pdf");
     fs::rename(&tracked, &parked).unwrap();
     complete(&p, Scan::start(&p, &p.rid).unwrap());
-    assert_eq!(active_issue_count(&p), 1);
+    assert_eq!(p.issue_counts().unwrap(), (0, 1));
     assert_eq!(p.get(&uid).unwrap()["state"], "missing");
-    let issue_id = page_issue_ids(&p).pop().unwrap();
-
+    let issue_id: String = p.db.query_row(
+        "SELECT id FROM issues WHERE node_id=? AND reason='missing' AND ignored=0",
+        [&uid], |r| r.get(0)
+    ).unwrap();
     let before_rev = p.rev().unwrap();
-    let result = p.ignore_issue(&issue_id).unwrap();
-    assert_eq!(result["revision"], json!(before_rev + 1));
-    assert_eq!(p.rev().unwrap(), before_rev + 1);
-    assert_eq!(active_issue_count(&p), 0);
     assert!(page_issue_ids(&p).is_empty());
     assert_eq!(p.get(&uid).unwrap()["state"], "missing");
     assert_eq!(
@@ -586,7 +581,8 @@ fn ignored_missing_stays_silent_until_resolved_and_alerts_again_when_missing_aga
 
     for _ in 0..2 {
         complete(&p, Scan::start(&p, &p.rid).unwrap());
-        assert_eq!(active_issue_count(&p), 0);
+        assert_eq!(p.issue_counts().unwrap(), (0, 1));
+        assert_eq!(p.rev().unwrap(), before_rev);
         assert!(page_issue_ids(&p).is_empty());
         assert_eq!(p.get(&uid).unwrap()["state"], "missing");
     }
@@ -594,7 +590,7 @@ fn ignored_missing_stays_silent_until_resolved_and_alerts_again_when_missing_aga
     drop(p);
     let (p, scan) = Project::open_with_scan(&root, false).unwrap();
     complete(&p, scan);
-    assert_eq!(active_issue_count(&p), 0);
+    assert_eq!(p.issue_counts().unwrap(), (0, 1));
     assert!(page_issue_ids(&p).is_empty());
     assert_eq!(
         p.db.query_row(
@@ -602,7 +598,7 @@ fn ignored_missing_stays_silent_until_resolved_and_alerts_again_when_missing_aga
             [&issue_id],
             |r| r.get::<_, bool>(0)
         ).unwrap(),
-        true
+        false
     );
     assert!(matches!(
         p.ignore_issue("does-not-exist"),
@@ -622,10 +618,8 @@ fn ignored_missing_stays_silent_until_resolved_and_alerts_again_when_missing_aga
 
     fs::rename(&tracked, &parked).unwrap();
     complete(&p, Scan::start(&p, &p.rid).unwrap());
-    assert_eq!(active_issue_count(&p), 1);
-    let next_ids = page_issue_ids(&p);
-    assert_eq!(next_ids.len(), 1);
-    assert_ne!(next_ids[0], issue_id);
+    assert_eq!(p.issue_counts().unwrap(), (0, 1));
+    assert!(page_issue_ids(&p).is_empty());
     assert_eq!(p.get(&uid).unwrap()["state"], "missing");
     assert_eq!(
         p.db.query_row("SELECT count(*) FROM nodes", [], |r| r.get::<_, i64>(0))
@@ -635,23 +629,70 @@ fn ignored_missing_stays_silent_until_resolved_and_alerts_again_when_missing_aga
 }
 
 #[test]
+fn missing_paths_are_read_only_paged_and_use_the_real_companion_name() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(root.join("article.txt"), "body").unwrap();
+    let p = Project::open(root, true).unwrap();
+    let notes = p.root.join("notes");
+    fs::create_dir(&notes).unwrap();
+    for name in ["first.txt", "other.txt"] {
+        fs::write(notes.join(name), "text").unwrap();
+    }
+    p.db.execute("UPDATE nodes SET container='notes',container_key=?,container_file_key=? WHERE name='article.txt'",
+        params![name_key("notes"), key(&notes).unwrap()]).unwrap();
+    complete(&p, Scan::start(&p, &p.rid).unwrap());
+    for name in ["first.txt", "other.txt"] {
+        fs::remove_file(notes.join(name)).unwrap();
+    }
+    complete(&p, Scan::start(&p, &p.rid).unwrap());
+    let revision = p.rev().unwrap();
+    let mut q = json!({"filter":"missing","limit":1,"cursor":null});
+    let first = p.issues_page(&q).unwrap();
+    q["cursor"] = first["nextCursor"].clone();
+    assert!(q["cursor"].is_string());
+    let second = p.issues_page(&q).unwrap();
+    assert!(second["nextCursor"].is_null());
+    let mut paths = [&first, &second].map(|page| page["items"][0]["paths"][0].as_str().unwrap());
+    paths.sort();
+    assert_eq!(paths, ["first.txt", "other.txt"].map(|n| format!("notes{}{n}", std::path::MAIN_SEPARATOR)));
+    assert_eq!(p.issue_counts().unwrap(), (0, 2));
+    assert_eq!(p.rev().unwrap(), revision);
+    assert!(!notes.join("first.txt").exists());
+    let mut other = q.clone();
+    other["filter"] = json!("active");
+    assert!(matches!(p.issues_page(&other), Err(Fault("CURSOR_STALE", _))));
+    other["filter"] = json!("all");
+    assert!(matches!(p.issues_page(&other), Err(Fault("INVALID_ARGUMENT", _))));
+    fs::write(notes.join("first.txt"), "new").unwrap();
+    complete(&p, Scan::start(&p, &p.rid).unwrap());
+    assert!(matches!(p.issues_page(&q), Err(Fault("CURSOR_STALE", _))));
+    assert_eq!(p.issue_counts().unwrap(), (0, 1));
+}
+
+#[test]
 fn issues_page_filters_ignored_project_and_node_rows_and_rejects_old_cursors() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("a.txt"), "a").unwrap();
     let p = Project::open(dir.path(), true).unwrap();
     p.db.execute_batch("
         INSERT INTO issues(id,node_id,part,reason,message,paths_json)
-            SELECT 'a-node',id,'self','missing','a','[]' FROM nodes WHERE name='a.txt';
+            SELECT '0-missing',id,'self','missing','missing','[]' FROM nodes WHERE name='a.txt';
+        INSERT INTO issues(id,node_id,part,reason,message,paths_json)
+            SELECT 'a-node',id,'container','inaccessible','a','[]' FROM nodes WHERE name='a.txt';
         INSERT INTO issues(id,node_id,part,reason,message,paths_json)
             VALUES('b-project',NULL,'project','interrupted','b','[]');
     ").unwrap();
 
     let first = p.issues_page(&json!({"cursor":null,"limit":1})).unwrap();
+    assert_eq!(p.issue_counts().unwrap(), (2, 1));
+    let search = p.page(&json!({"query":"a","cursor":null,"limit":10}), true).unwrap();
+    assert_eq!(search["coverage"]["issues"], 2);
     assert_eq!(first["items"][0]["issueId"], "a-node");
     let cursor = first["nextCursor"].as_str().unwrap().to_owned();
 
     p.ignore_issue("a-node").unwrap();
-    assert_eq!(active_issue_count(&p), 1);
+    assert_eq!(p.issue_counts().unwrap(), (1, 1));
     assert_eq!(page_issue_ids(&p), ["b-project"]);
     assert!(matches!(
         p.issues_page(&json!({"cursor":cursor,"limit":1})),
@@ -659,12 +700,12 @@ fn issues_page_filters_ignored_project_and_node_rows_and_rejects_old_cursors() {
     ));
 
     p.ignore_issue("b-project").unwrap();
-    assert_eq!(active_issue_count(&p), 0);
+    assert_eq!(p.issue_counts().unwrap(), (0, 1));
     assert!(page_issue_ids(&p).is_empty());
 }
 
 #[test]
-fn legacy_v1_issues_table_is_migrated_in_place_without_hiding_existing_issues() {
+fn legacy_missing_records_are_silent_without_setting_ignored() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("a.txt"), "a").unwrap();
     let (p, scan) = Project::open_with_scan(dir.path(), true).unwrap();
@@ -693,8 +734,8 @@ fn legacy_v1_issues_table_is_migrated_in_place_without_hiding_existing_issues() 
         p.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
         1
     );
-    assert_eq!(active_issue_count(&p), 1);
-    assert_eq!(page_issue_ids(&p), ["legacy-issue"]);
+    assert_eq!(p.issue_counts().unwrap(), (0, 1));
+    assert!(page_issue_ids(&p).is_empty());
     assert_eq!(
         p.db.query_row(
             "SELECT ignored FROM issues WHERE id='legacy-issue'",
@@ -705,11 +746,11 @@ fn legacy_v1_issues_table_is_migrated_in_place_without_hiding_existing_issues() 
     );
     assert!(p.db.execute("UPDATE issues SET ignored=2", []).is_err());
 
-    p.ignore_issue("legacy-issue").unwrap();
-    assert_eq!(active_issue_count(&p), 0);
+    // An old client may already have dismissed this item.
+    p.db.execute("UPDATE issues SET ignored=1 WHERE id='legacy-issue'", []).unwrap();
     drop(p);
     let (reopened, scan) = Project::open_with_scan(dir.path(), false).unwrap();
     complete(&reopened, scan);
-    assert_eq!(active_issue_count(&reopened), 0);
+    assert_eq!(reopened.issue_counts().unwrap(), (0, 1));
     assert_eq!(reopened.issues_page(&json!({"cursor":null,"limit":100})).unwrap()["items"].as_array().unwrap().len(), 0);
 }

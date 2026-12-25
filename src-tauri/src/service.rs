@@ -42,13 +42,6 @@ fn recent_file(app: &AppHandle) -> R<PathBuf> {
 fn emit(app: &AppHandle, event: &str, v: V) {
     let _ = app.emit_to("main", event, json!({"apiVersion":1,"data":v}));
 }
-fn issue_count(p: &Project) -> rusqlite::Result<usize> {
-    p.db.query_row(
-        "SELECT count(*) FROM issues WHERE ignored=0",
-        [],
-        |r| r.get(0),
-    )
-}
 fn tree(app: &AppHandle, p: &Project, origin: &str) {
     if let Ok(rev) = p.rev() {
         emit(
@@ -56,7 +49,7 @@ fn tree(app: &AppHandle, p: &Project, origin: &str) {
             "fm:tree-changed",
             json!({"sessionId":p.session,"origin":origin,"revision":rev,"changedIds":[],"parentIds":[],"removedIds":[],"reset":true}),
         );
-        let count = issue_count(p).unwrap_or(0);
+        let (count, _) = p.issue_counts().unwrap_or_default();
         emit(
             app,
             "fm:issues-changed",
@@ -518,9 +511,9 @@ impl Service {
                     .filter(|v| active(v) && v["sessionId"] == p.session)
                     .map(|v| v["jobId"].clone())
                     .collect::<Vec<_>>();
-                let issues = issue_count(p)?;
+                let (issues, missing) = p.issue_counts()?;
                 Ok(
-                    json!({"projectId":p.project_id,"sessionId":p.session,"readOnly":false,"revision":rev,"root":p.get(&p.rid)?,"activeJobIds":active_ids,"issueCount":issues}),
+                    json!({"projectId":p.project_id,"sessionId":p.session,"readOnly":false,"revision":rev,"root":p.get(&p.rid)?,"activeJobIds":active_ids,"issueCount":issues,"missingCount":missing}),
                 )
             }
             "project_close" => {
@@ -570,7 +563,7 @@ impl Service {
                 emit(
                     app,
                     "fm:issues-changed",
-                    json!({"sessionId":p.session,"revision":result["revision"],"count":issue_count(p)?}),
+                    json!({"sessionId":p.session,"revision":result["revision"],"count":p.issue_counts()?.0}),
                 );
                 Ok(result)
             }
@@ -791,7 +784,7 @@ impl Service {
         )).ok_or_else(missing)?;
         Ok(json!({"sessionId":sid,"jobId":jid,"op":op,"state":"needsRepair",
             "seq":0,"processed":0,"total":null,"bytesCopied":"0",
-            "error":Fault("REPAIR_REQUIRED","上次操作中断，请查看目录核对中的告警".into()).json()}))
+            "error":Fault("REPAIR_REQUIRED","上次操作中断，请在「目录状态」中查看相关路径".into()).json()}))
     }
 
     fn handle(&self, app: AppHandle, cmd: &str, request: V) -> Result<V, V> {

@@ -1,6 +1,11 @@
 # Exercise the actual ZIP without inheriting the build script's data paths.
+param([string]$ArchivePath)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $ArchivePath) {
+  $ArchivePath = Join-Path $root 'release/FileMind-Windows-x64.zip'
+}
+$ArchivePath = (Resolve-Path -LiteralPath $ArchivePath).Path
 $base = Join-Path $root '.tools/tmp'
 New-Item -ItemType Directory -Force -Path $base | Out-Null
 $base = (Resolve-Path -LiteralPath $base).Path
@@ -8,7 +13,7 @@ $name = 'FileMind portable ' + [guid]::NewGuid().ToString('N')
 $dir = Join-Path $base $name
 New-Item -ItemType Directory -Path $dir | Out-Null
 try {
-  Expand-Archive -LiteralPath (Join-Path $root 'release/FileMind-Windows-x64.zip') -DestinationPath $dir
+  Expand-Archive -LiteralPath $ArchivePath -DestinationPath $dir
   $info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $dir 'FileMind.exe'))
   $info.WorkingDirectory = $root
   $info.UseShellExecute = $false

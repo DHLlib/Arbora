@@ -905,9 +905,9 @@ impl Project {
             }
             let _ = self.report_interruption(job, &log);
             return if self.original_in_place(&log).is_ok() {
-                err("REPAIR_REQUIRED", "原件已在原位置，暂存目录仍需核对。请在告警中查看位置")
+                err("REPAIR_REQUIRED", "原件已在原位置，暂存目录仍需核对。请在「目录状态」中查看位置")
             } else {
-                err("REPAIR_REQUIRED", "回收未能安全撤回，请在告警中查看原件和暂存位置")
+                err("REPAIR_REQUIRED", "回收未能安全撤回，请在「目录状态」中查看原件和暂存位置")
             };
         }
         let result = (|| -> R<()> {

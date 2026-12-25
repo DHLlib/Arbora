@@ -53,7 +53,7 @@
 }
 
 @media (max-width: 800px) {
-  .topbar .top-actions button:nth-child(-n+3) { display: grid; }
+  .topbar .top-actions > button:nth-child(-n+3) { display: grid; }
   .topbar .brand span:last-child, .topbar .search-box kbd { display: none; }
   .topbar .search-box { min-width: 0; }
 }

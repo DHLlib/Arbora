@@ -24,7 +24,7 @@ python -B tools/filemind_map.py "D:\资料\毕业设计" map --limit 500
 | `children [--id ID 或 --path 路径]` | 指定节点的直接子项，省略目标时取根下第一层。外层 `parent` 保留父节点的收录策略和扫描状态，空页时也能检查。按 `sortKey, id` 排序 |
 | `search 搜索词` | 在根名、节点真实名称、伴生目录名和可用目录描述中做字面子串匹配。使用 SQLite `lower`，默认只折叠 ASCII 大小写。按折叠后的节点名、ID 排序。旧标题和文件正文不参与 |
 | `map` | 按 ID 分页返回全部索引节点，含根、缺失和冲突记录。父项可能晚于子项，按 `id` 与 `parentId` 连接，再按 `sortKey, id` 恢复同级顺序 |
-| `issues` | 按 ID 分页返回所有告警，包括项目级和已忽略的告警 |
+| `issues` | 按 ID 分页返回当前缺失记录和其他问题，包含项目级和已忽略的记录 |
 
 例如 `参考资料.url` 的节点 ID 为 `u`，伴生目录叫 `摘录`。用 `get --path "摘录"` 会得到所属文件，`targetPart` 为 `container`，`relativePath` 为 `参考资料.url`，`containerPath` 为 `摘录`。用 `children --id u` 或 `children --path "摘录"` 可取下级。笔记节点的部分字段如下。
 
@@ -46,7 +46,7 @@ python -B tools/filemind_map.py "D:\资料\毕业设计" map --limit 500
 成功时 `ok=true`。先分别检查下面三个问题。
 
 1. **收录范围还有缺口吗？** `partial` 表示全图有目录或伴生目录的 `scan` 未达到 `complete`，数量见 `uncompletedDirectories`。节点的 `indexMode` 是 `full`、`lazy` 或 `entryOnly`，分别代表完整、按需和仅登记。`scan` 区分 `unscanned`、`scanning`、`complete`、`excluded` 和 `incomplete`。检查空目录时，应查看该目录自身状态。未扫描、主动排除、无法读取均不能推断为空。
-2. **记录有异常吗？** `state` 为 `ok`、`missing`、`conflict` 或 `inaccessible`。`hasConflicts` 汇总冲突节点以及身份歧义、替换告警。即使 `partial=false`，也要检查状态与告警。`issueCount` 含已忽略的 `ignoredIssueCount`。节点内嵌自身的 `issues`，`part` 区分主体、伴生目录和项目。单独的 `issues` 命令还会在路径线索为空时，尽量补出主体或伴生目录的相对路径。
+2. **记录有异常吗？** `state` 为 `ok`、`missing`、`conflict` 或 `inaccessible`。`hasConflicts` 汇总冲突节点以及身份歧义、替换告警。即使 `partial=false`，也要检查状态与告警。查询工具的 `issueCount` 统计全部记录，包括 `reason=missing` 和已忽略的 `ignoredIssueCount`。桌面待处理告警只统计未忽略且原因非 `missing` 的记录。节点内嵌自身的 `issues`，`part` 区分主体、伴生目录和项目。单独的 `issues` 命令还会在路径线索为空时，尽量补出主体或伴生目录的相对路径。
 3. **当前查询还有下一页吗？** `hasMore` 仅反映这次查询的剩余结果。为真时沿用原命令、目标、搜索词和页大小，追加 `--cursor` 并原样传入 `nextCursor`。最后一页的 `nextCursor` 为 `null`。分页命令的 `--limit` 默认 100，允许 1–500。
 
 所有节点查询均保留索引内的缺失记录。`hiddenByMissing=true` 说明主体或其所在分支已标记缺失。仅伴生目录缺失时，主文件仍可见，下级会带缺失标记。忽略告警只关闭提醒。`ancestorProblemId` 指向最近一个状态异常、有告警或扫描未完成的祖先，可用 `get --id` 检查。

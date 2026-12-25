@@ -17,8 +17,10 @@ pub struct Project {
     expanded: RefCell<HashSet<String>>,
     _lock: crate::platform::ProjectLock,
 }
-// Keep the original IDs, titles and file keys for recovery. An ignored warning
-// still describes a missing path. Losing a companion hides its children only.
+// Classify missing entries on read so existing indexes need no rewrites.
+const ACTIVE_ISSUE: &str = "i.ignored=0 AND i.reason<>'missing'";
+
+// Keep the original IDs and metadata. Losing a companion hides its children only.
 const COLUMNS: &str = "SELECT id,parent_id,name,kind,custom_title,container,version,state,index_mode,scan,
     CASE WHEN EXISTS (SELECT 1 FROM issues WHERE node_id=n.id AND reason='missing')
          THEN 0 ELSE (SELECT count(*) FROM nodes c WHERE c.parent_id=n.id
@@ -437,31 +439,58 @@ impl Project {
         }
         Ok(None)
     }
+    pub fn issue_counts(&self) -> rusqlite::Result<(usize, usize)> {
+        self.db.query_row(
+            &format!("SELECT count(*) FILTER (WHERE {ACTIVE_ISSUE}),
+                      count(*) FILTER (WHERE i.reason='missing') FROM issues i"),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
     pub fn issues_page(&self, d: &V) -> R<V> {
         let limit = d["limit"].as_i64().filter(|n| (1..=500).contains(n)).ok_or_else(invalid)?;
         let rev = self.rev()?;
-        let prefix = format!("{rev}-{limit}-issues:");
+        let (scope, predicate) = match d.get("filter") {
+            None => ("issues", ACTIVE_ISSUE),
+            Some(v) if v == "active" => ("issues", ACTIVE_ISSUE),
+            Some(v) if v == "missing" => ("missing", "i.reason='missing'"),
+            _ => return Err(invalid()),
+        };
+        let prefix = format!("{rev}-{limit}-{scope}:");
         let after = if d["cursor"].is_null() {
             ""
         } else {
             field(d, "cursor")?.strip_prefix(&prefix)
                 .ok_or_else(|| Fault("CURSOR_STALE", "问题清单已更新，请重新加载".into()))?
         };
-        let mut q = self.db.prepare_cached("SELECT i.id,i.node_id,i.part,i.reason,i.message,i.paths_json,
-            CASE WHEN i.part='container' THEN n.container ELSE n.name END
+        let mut q = self.db.prepare_cached(&format!("SELECT i.id,i.node_id,i.part,i.reason,i.message,i.paths_json,
+            CASE WHEN i.part='container' THEN n.container ELSE n.name END, n.parent_id
             FROM issues i LEFT JOIN nodes n ON n.id=i.node_id
-            WHERE i.id>?1 AND i.ignored=0 ORDER BY i.id LIMIT ?2")?;
+            WHERE i.id>?1 AND {predicate} ORDER BY i.id LIMIT ?2"))?;
         let mut rows = q.query(params![after, limit + 1])?;
         let mut items = Vec::new();
+        let mut positions = Vec::new();
+        let mut locations = Vec::new();
         while let Some(r) = rows.next()? {
             let mut paths = serde_json::from_str::<Vec<String>>(&r.get::<_,String>(5)?)
                 .map_err(|_| Fault("INDEX_INVALID", "问题记录路径无效".into()))?;
             if paths.is_empty() {
                 if let Some(name) = r.get::<_, Option<String>>(6)? {
-                    paths.push(name);
+                    if let Some(parent) = r.get::<_, Option<String>>(7)? {
+                        positions.push(items.len());
+                        locations.push(json!({"parentId":parent,"name":name}));
+                    } else {
+                        paths.push(name);
+                    }
                 }
             }
             items.push(json!({"issueId":r.get::<_,String>(0)?,"nodeId":r.get::<_,Option<String>>(1)?,"part":r.get::<_,String>(2)?,"reason":r.get::<_,String>(3)?,"message":r.get::<_,String>(4)?,"paths":paths}));
+        }
+        // Reuse the indexed parent chain, even for absent paths. Preserve
+        // explicit locations from interrupted operations exactly as recorded.
+        self.search_paths(&mut locations)?;
+        for (i, location) in positions.into_iter().zip(locations) {
+            items[i]["paths"] = json!([location["relativePath"]]);
         }
         let next = if items.len() > limit as usize {
             items.pop();
@@ -511,10 +540,10 @@ impl Project {
             let mut current = field(item, "parentId")?;
             while current != self.rid {
                 if parts.len() > folders.len() {
-                    return err("INDEX_INVALID", "搜索结果的上级目录缺失或存在循环");
+                    return err("INDEX_INVALID", "索引中的上级目录缺失或存在循环");
                 }
                 let (parent, folder) = folders.get(current)
-                    .ok_or_else(|| Fault("INDEX_INVALID", "搜索结果的上级目录缺失".into()))?;
+                    .ok_or_else(|| Fault("INDEX_INVALID", "索引中的上级目录缺失".into()))?;
                 parts.push(folder);
                 current = parent;
             }
@@ -579,7 +608,7 @@ impl Project {
                     count(*) FILTER (WHERE scan='incomplete'),
                     count(*) FILTER (WHERE scan='excluded'),
                     count(*) FILTER (WHERE state='conflict'),
-                    (SELECT count(*) FROM issues WHERE ignored=0)
+                    (SELECT count(*) FROM issues i WHERE {ACTIVE_ISSUE})
                     FROM nodes WHERE id NOT IN hidden"),
                 [], |r| Ok([r.get::<_,i64>(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?])
             )?;

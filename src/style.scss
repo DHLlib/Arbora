@@ -36,7 +36,7 @@ button { color: inherit; cursor: pointer; }
   .node-menu, .search-results, .modal, .directory-card {
     animation: surface-in .15s ease-out;
   }
-  .top-actions button:active:not(:disabled), .zoom button:active { scale:.94; }
+  .top-actions > button:active:not(:disabled), .sync-button:active:not(:disabled), .zoom button:active { scale:.94; }
 }
 @keyframes surface-in { from { opacity:0; translate:0 3px; } to { opacity:1; translate:0 0; } }
 @media (prefers-reduced-motion:reduce) {
@@ -75,9 +75,12 @@ kbd { font: 10px "Segoe UI", sans-serif; padding: 2px 5px; border: 1px solid var
 .search-results button small { color: var(--muted); font-size: 11px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
 .search-results > p, .search-results > .partial { padding: 12px; display: block; font-size: 12px; color: var(--muted); margin: 0; }
 .top-actions { display: flex; gap: 4px; }
-.top-actions button, .detail-head button { position: relative; display: grid; place-items: center; width: 34px; height: 34px; border: 0; background: transparent; border-radius: 8px; color: var(--muted); }
-.top-actions button:hover, .detail-head button:hover { background: var(--soft); color: var(--brand); }
-.issue-button em { position: absolute; right: 0; top: 0; font: 9px Arial; color: white; background: #d56557; border-radius: 8px; min-width: 14px; height: 14px; display: grid; place-items: center; }
+.refresh-actions { display:flex; align-items:center; border-radius:8px; }
+.refresh-actions:hover, .refresh-actions:focus-within { background:var(--soft); }
+.top-actions > button, .refresh-actions > button, .detail-head button { position: relative; display: grid; place-items: center; width: 34px; height: 34px; border: 0; background: transparent; border-radius: 8px; color: var(--muted); }
+.top-actions > button:hover, .refresh-actions > button:hover, .detail-head button:hover { background: var(--soft); color: var(--brand); }
+.refresh-actions > .sync-button { border-radius:8px 0 0 8px; }
+.refresh-actions > .sync-button::after { content:''; position:absolute; right:0; width:1px; height:14px; background:var(--line); }
 .welcome { height: calc(100% - 62px); display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; padding: 35px 20px 70px; background-image: radial-gradient(#7e79c61c 1px,transparent 1px); background-size: 25px 25px; }
 .welcome-art { width: 310px; height: 120px; position: relative; margin-bottom: 30px; }
 .welcome-art span { position: absolute; display: grid; place-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 15px; box-shadow: 0 9px 25px #38346012; color: var(--brand); }
@@ -233,11 +236,10 @@ kbd { font: 10px "Segoe UI", sans-serif; padding: 2px 5px; border: 1px solid var
 .centered { display: block; margin: 8px auto 0; }
 .theme-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }.theme-grid button { position: relative; display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 11px; }.theme-grid button.selected { border-color: var(--brand); }.theme-grid i { width: 27px; height: 27px; border-radius: 7px; background: linear-gradient(135deg,#f8f8fc 50%,#6664df 50%); border: 1px solid #ddd; }.theme-grid .theme-dark i { background: linear-gradient(135deg,#252533 50%,#9895ff 50%); }.theme-grid .theme-forest i { background: linear-gradient(135deg,#f1f7f3 50%,#337c65 50%); }.theme-grid svg { margin-left: auto; width: 13px; color: var(--brand); }
 .opacity-range { accent-color: var(--brand); width: 100%; }.setting-note { margin-bottom: 0; }
-.issue-row { display: flex; align-items: flex-start; gap: 10px; padding: 13px 0; border-bottom: 1px solid var(--line); }.issue-row > svg { color: #ce744d; width: 16px; margin-top: 2px; flex-shrink: 0; }.issue-row > div { display: grid; gap: 5px; flex: 1; min-width: 0; }.issue-row b { font-size: 12px; }.issue-row > div > span { font-size: 10px; color: var(--muted); word-break: break-all; }.issue-row button { border: 0; background: none; color: var(--brand); font-size: 11px; }.issue-row button:disabled { opacity: .55; cursor: wait; }.issue-row .issue-actions { display: flex; flex-direction: row; align-items: center; gap: 10px; flex: none; }.issue-row .issue-ignore { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }.issue-row .issue-ignore svg { width: 12px; }
 .spin { animation: spin 1s linear infinite; }@keyframes spin { to { transform: rotate(360deg); } }
 @media (max-width: 1050px) {
   .project-path { display: none; }.topbar { gap: 12px; }.search-box { width: min(390px,42vw); }
 }
 @media (max-width: 800px) {
-  .search-box { width: auto; flex: 1; }.top-actions button:nth-child(-n+3) { display: none; }
+  .search-box { width: auto; flex: 1; }.top-actions > button:nth-child(-n+3) { display: none; }
 }

@@ -52,7 +52,7 @@ defineExpose({save, dirty, saving})
     </header>
     <div class="directory-info">
       <span class="directory-index" :data-scan="node.scan">{{ modes[node.indexMode] }} · {{ scans[node.scan] }}</span>
-      <span class="directory-summary" :class="{warning: node.state !== 'ok'}">{{ summary }}</span>
+      <span class="directory-summary" :class="{warning: node.state === 'conflict' || node.state === 'inaccessible'}">{{ summary }}</span>
     </div>
     <div class="directory-editor">
       <DirectoryDescription ref="description" :node="node"/>

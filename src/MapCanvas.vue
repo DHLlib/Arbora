@@ -583,7 +583,7 @@ function draw(){
  c.restore()
  }
  c.font=canvasFont
- c.fillStyle=n.state!=='ok'?'#e16954':root?'#fff':v('ink')
+ c.fillStyle=n.state==='conflict'||n.state==='inaccessible'?'#e16954':root?'#fff':v('ink')
  let s=n.name
  if(c.measureText(s).width>w-57){
    const dot=s.lastIndexOf('.')

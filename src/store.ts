@@ -2,7 +2,7 @@ import {invoke} from '@tauri-apps/api/core'
 import {listen} from '@tauri-apps/api/event'
 import {defineStore} from 'pinia'
 import {ref,computed} from 'vue'
-import type {Command,Commands,Events,Payload,Success,NodeView,Job,Project,Change,Plan,Source,Appearance,Issue} from '../contracts/v1/ipc'
+import type {Command,Commands,Events,Payload,Success,NodeView,Job,Project,Change,Plan,Source,Appearance} from '../contracts/v1/ipc'
 export const native=!!(window as unknown as {__TAURI_INTERNALS__:unknown}).__TAURI_INTERNALS__
 export async function call<C extends Command>(c:C, data:Commands[C]['input']):Promise<Commands[C]['output']>{
  if(!native)throw new Error('请通过 FileMind 桌面应用打开本地文件夹')
@@ -19,7 +19,7 @@ export async function on<K extends keyof Events>(event:K,fn:(v:Events[K])=>void)
 export const useMind=defineStore('mind',()=>{
  const project=ref<Project>(),selectedId=ref(''),children=ref<Record<string,NodeView[]>>({}),more=ref<Record<string,string>>({})
  const job=ref<Job>(),appearance=ref<Appearance>({theme:'system',backgroundOpacity:1,version:0})
- const toast=ref(''),issues=ref<Issue[]>([])
+ const toast=ref('')
  const session=computed(()=>({sessionId:project.value?.sessionId??''}))
  const target=(nodeId:string)=>({...session.value,nodeId})
  const nodes=computed(()=>new Map([...(project.value?[project.value.root]:[]),...Object.values(children.value).flat()].map(n=>[n.nodeId,n])))
@@ -51,7 +51,7 @@ export const useMind=defineStore('mind',()=>{
  }
  const indexing=ref(false)
  let loading:Promise<void>|undefined
- let pending=false,refreshTimer=0,closing=false,issuesRevision=-1
+ let pending=false,refreshTimer=0,closing=false
  function reload():Promise<void>{
  pending=true
  if(!loading)loading=(async()=>{
@@ -78,19 +78,6 @@ export const useMind=defineStore('mind',()=>{
  }
  if(state.sessionId!==session.value.sessionId)return
  for(const k of Object.keys(children.value))if(!visible.has(k)){delete children.value[k];delete more.value[k]}
- const nextIssues:Issue[]=[]
- if(state.issueCount){
-   let cursor:string|null=null
-   do{
-     const page:Commands['issues_list']['output']=await call('issues_list',{sessionId:owner,cursor,limit:500})
-     if(closing||owner!==session.value.sessionId)return
-     if(page.revision!==state.revision){pending=true;return}
-     nextIssues.push(...page.items)
-     cursor=page.nextCursor
-   }while(cursor)
- }
- issues.value=nextIssues
- issuesRevision=state.revision
  }catch(e:any){
    if(closing||owner!==session.value.sessionId)return
    if(e?.code==='CURSOR_STALE'){pending=true;return}
@@ -107,7 +94,7 @@ export const useMind=defineStore('mind',()=>{
  if(j.state==='cancelled'){job.value=undefined;throw new Error('已取消任务')}
  if(j.state==='succeeded'){
    job.value=undefined
-   if(j.op==='trash')say(j.projectBin?'已移入项目回收站，可从顶部回收站按钮找回':'已移入系统回收站')
+   if(j.op==='trash')say(j.projectBin?'已移入项目回收站，可从顶部回收站按钮查看':'已移入系统回收站')
    return j.resultNodeId
  }
  await new Promise(r=>setTimeout(r,160))
@@ -115,7 +102,6 @@ export const useMind=defineStore('mind',()=>{
  }
  function start(p:Project){
  const {firstPage,...state}=p
- issues.value=[];issuesRevision=-1
  project.value=state
  selectedId.value=p.root.nodeId
  if(firstPage&&!p.root.collapsed){
@@ -123,7 +109,7 @@ export const useMind=defineStore('mind',()=>{
    more.value[p.root.nodeId]=firstPage.nextCursor??''
  }
  // Paint the first page without waiting for work outside the viewport.
- if(!firstPage || p.issueCount || firstPage.items.some(n=>!n.collapsed&&n.childCount!==0))void guard(reload)
+ if(!firstPage || firstPage.items.some(n=>!n.collapsed&&n.childCount!==0))void guard(reload)
  if(p.activeJobIds.length)void followScan(p.sessionId,p.activeJobIds[0])
  }
  async function followScan(s:string,id:string){
@@ -178,7 +164,7 @@ export const useMind=defineStore('mind',()=>{
    scheduleRefresh()
  })
  await on('fm:issues-changed',v=>{
-   if(v.sessionId===session.value.sessionId&&v.revision>issuesRevision)scheduleRefresh()
+   if(v.sessionId===session.value.sessionId&&v.revision>(project.value?.revision??0))scheduleRefresh()
  })
  })
  }
@@ -194,7 +180,7 @@ export const useMind=defineStore('mind',()=>{
  toast.value=''
  window.clearTimeout(refreshTimer);refreshTimer=0;job.value=undefined
  loaded.clear()
- project.value=undefined;children.value={};more.value={};issues.value=[];selectedId.value=''
+ project.value=undefined;children.value={};more.value={};selectedId.value=''
  }
- return {project,indexing,selectedId,children,more,selected,session,target,job,appearance,toast,issues,say,report,guard,page,reload,wait,start,toggle,locate,plan,commit,install,close}
+ return {project,indexing,selectedId,children,more,selected,session,target,job,appearance,toast,say,report,guard,page,reload,wait,start,toggle,locate,plan,commit,install,close}
 })

@@ -8,6 +8,7 @@ import {
 } from 'lucide-vue-next'
 import MapCanvas from './MapCanvas.vue'
 import DirectoryDescription from './DirectoryDescription.vue'
+import DirectoryStatus from './DirectoryStatus.vue'
 import { useNodeSearch } from './nodeSearch'
 import { importChange, importFailure, importTarget, plannedFolder, uniqueSources, type ImportProblem, type ImportTarget } from './importFlow'
 import './searchImport.scss'
@@ -32,14 +33,13 @@ const opening = ref(false)
 const closing = ref(false)
 const navigating = ref(false)
 const recentProjects = ref<RecentProject[]>([])
-const modal = ref<'details' | 'import' | 'rename' | 'attach' | 'confirm' | 'settings' | 'issues'>()
+const modal = ref<'details' | 'import' | 'rename' | 'attach' | 'confirm' | 'settings'>()
 const plan = ref<Plan>()
 const unindexed = ref<string[]>([])
 const trashAck = ref(false)
 const allowProjectBin = ref(true)
 const busy = ref(false)
 const syncing = ref('')
-const ignoringIssue = ref('')
 const batch = ref<{ target: ImportTarget; sources: Source[]; dropped: boolean }>()
 const importError = ref<ImportProblem>()
 const picking = ref(false)
@@ -78,9 +78,11 @@ const kindNames: Record<string, string> = {
 const currentSource = computed(() => batch.value?.sources[0])
 const connecting = computed(() => busy.value && batch.value?.dropped ? currentSource.value?.sourceId ?? '' : '')
 const scanning = computed(() => !!syncing.value || store.indexing || store.job?.op === 'scan')
+const canRefresh = computed(() => !!store.project && !map.value?.editing && !map.value?.saving &&
+  !scanning.value && !store.job && !modal.value && !busy.value && !closing.value && !picking.value && !navigating.value)
 const scope = computed(() => {
   const node = store.selected
-  if (!node || selectionGone.value) return '原选中位置已不可见，请重新选择'
+  if (!node) return ''
   if (!node.parentId) return '整个项目的已收录分支'
   if (node.indexMode === 'entryOnly') return `「${node.name}」本身，目录内容已排除`
   return node.kind === 'directory' ? `「${node.name}」分支` : `「${node.name}」的所在目录（仅本层）`
@@ -466,22 +468,17 @@ async function locate(nodeId: string, fromSearch = false) {
   } catch (error) { store.report(error) }
   finally { navigating.value = false }
 }
-async function ignoreIssue(issueId: string) {
-  if (ignoringIssue.value || !store.project) return
-  ignoringIssue.value = issueId
-  try {
-    await call('issue_ignore', { ...store.session, issueId })
-    await store.reload()
-  } catch (error) {
-    store.report(error)
-    await store.guard(() => store.reload())
-  } finally {
-    ignoringIssue.value = ''
-  }
+function refreshKey(event: KeyboardEvent) {
+  if (event.key !== 'F5' || !store.project || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return
+  // Catch WebView reload even when a text editor stops bubbling key events.
+  event.preventDefault()
+  if (event.repeat || event.isComposing || !canRefresh.value) return
+  menu.value = undefined
+  void sync()
 }
 async function sync() {
   const node = store.selected
-  if (!node || selectionGone.value || scanning.value || store.job) return
+  if (!node || !canRefresh.value) return
   const session = store.session.sessionId
   syncing.value = scope.value
   try {
@@ -491,12 +488,9 @@ async function sync() {
     if (session !== store.session.sessionId) return
     await store.reload()
     if (!store.project || session !== store.session.sessionId) return
-    const count = store.project.issueCount
-    const { node: updated } = await call('node_get', store.target(node.nodeId))
-    if (session !== store.session.sessionId) return
-    const status = updated.state !== 'ok' ? stateLabels[updated.state] :
-      updated.kind !== 'directory' || updated.scan === 'complete' ? '已核对' : scanLabels[updated.scan]
-    store.say(`${syncing.value} · ${status}${count ? `。项目仍有 ${count} 条告警` : ''}`)
+    if (store.selected?.nodeId === node.nodeId && store.selected.scan === 'incomplete') {
+      store.say(`${syncing.value} · 部分内容无法读取`)
+    }
   } catch (error) {
     if (session === store.session.sessionId) {
       store.report(error)
@@ -578,6 +572,7 @@ watch(() => store.appearance, value => {
   document.documentElement.style.setProperty('--background-opacity', String(windowTransparency ? value.backgroundOpacity : 1))
 }, { deep: true, immediate: true })
 onMounted(() => {
+  window.addEventListener('keydown', refreshKey, true)
   window.addEventListener('keydown', keydown)
   window.addEventListener('pointerdown', dismissMenu, true)
   window.addEventListener('wheel', dismissMenu, true)
@@ -600,6 +595,7 @@ onMounted(() => {
   })
 })
 onUnmounted(() => {
+  window.removeEventListener('keydown', refreshKey, true)
   window.removeEventListener('keydown', keydown)
   window.removeEventListener('pointerdown', dismissMenu, true)
   window.removeEventListener('wheel', dismissMenu, true)
@@ -650,13 +646,13 @@ onUnmounted(() => {
         <nav class="top-actions">
           <button title="选择文件导入" @click="chooseImport('file')"><Import/></button>
           <button title="选择文件夹导入" @click="chooseImport('folder')"><FolderPlus/></button>
-          <button class="sync-button" :title="scanning ? '正在与磁盘核对' : '与磁盘核对 · '+scope" :disabled="map?.editing || scanning || !!store.job || selectionGone" @click="sync"><RefreshCw :class="{spin:scanning}"/></button>
+          <div class="refresh-actions">
+            <button class="sync-button" :title="scanning ? '正在刷新' : '刷新 · '+scope+' (F5)'" aria-label="刷新" aria-keyshortcuts="F5"
+              :disabled="!canRefresh" @click="sync"><RefreshCw :class="{spin:scanning}"/></button>
+            <DirectoryStatus :project="store.project" :scope="scope" :disabled="!!map?.editing || navigating"
+              :scanning="scanning" @locate="locate" />
+          </div>
           <button title="打开项目回收站" :disabled="map?.editing" @click="openProjectBin"><Trash2/></button>
-          <button class="issue-button" :disabled="map?.editing" :title="store.project.issueCount ? '核对问题' : scanning ? '正在核对' : '暂无待处理告警'" @click="modal='issues'">
-            <template v-if="store.project.issueCount"><AlertTriangle/><em>{{ store.project.issueCount }}</em></template>
-            <LoaderCircle v-else-if="scanning" class="spin"/>
-            <Check v-else/>
-          </button>
           <button title="外观设置" :disabled="map?.editing" @click="modal='settings'"><Settings/></button>
 
         </nav>
@@ -714,7 +710,7 @@ onUnmounted(() => {
       </template>
     </div>
     <div v-if="store.job" class="job-card">
-      <LoaderCircle class="spin"/><div><b>{{ store.job.state==='cancelling'?'正在取消':store.job.op==='scan'?'正在核对'+(syncing || '目录'):'正在应用文件变更' }}</b><span>已处理 {{ store.job.processed }} 项<template v-if="store.job.total"> / {{ store.job.total }}</template></span></div>
+      <LoaderCircle class="spin"/><div><b>{{ store.job.state==='cancelling'?'正在取消':store.job.op==='scan'?'正在刷新'+(syncing || '目录'):'正在应用文件变更' }}</b><span>已处理 {{ store.job.processed }} 项<template v-if="store.job.total"> / {{ store.job.total }}</template></span></div>
       <button v-if="store.job.state!=='committing' && store.job.state!=='cancelling'" @click="cancelJob">取消</button>
     </div>
     <Transition name="toast"><div v-if="store.toast" class="toast" role="status"><Info/>{{ store.toast }}</div></Transition>
@@ -765,7 +761,8 @@ onUnmounted(() => {
             <button class="secondary" @click="openSelected('reveal')"><MapPin/>定位文件</button>
             <button v-if="store.selected.kind==='directory'" class="secondary" @click="openSelected('open')"><FolderOpen/>打开文件夹</button>
           </div>
-          <div v-if="store.selected.state!=='ok'" class="state-warning"><AlertTriangle/>{{ stateLabels[store.selected.state] }}，请先与磁盘核对。</div>
+          <p v-if="store.selected.state==='missing'" class="queue-note">原位置未找到{{ store.selected.container ? '关联的伴生目录' : '此项' }}。</p>
+          <div v-else-if="store.selected.state!=='ok'" class="state-warning"><AlertTriangle/>{{ stateLabels[store.selected.state] }}，请先与磁盘核对。</div>
         </template>
 
         <template v-else-if="modal==='import' && currentSource && batch">
@@ -840,21 +837,6 @@ onUnmounted(() => {
           </template>
         </template>
 
-        <template v-else-if="modal==='issues'">
-          <p class="eyebrow">DISK RECONCILIATION</p><h2>目录核对</h2>
-          <p class="modal-subtitle">{{ selectionGone ? scope : '核对范围为'+scope }}。告警来自整个项目，忽略只会关闭提醒。</p>
-          <div v-if="scanning" class="notice" role="status">正在核对{{ syncing || '目录' }}，告警可能继续变化。</div>
-          <div v-else-if="store.project?.issueCount !== store.issues.length" class="notice">告警清单正在更新。</div>
-          <div v-else-if="!store.issues.length" class="content-empty"><Check/><p>暂无待处理告警。未扫描和已排除的内容不在核对结果中。</p></div>
-          <div v-for="issue in store.issues" :key="issue.issueId" class="issue-row">
-            <AlertTriangle/><div><b>{{ issue.message }}</b><span>{{ issue.paths.join('、') || issue.nodeId || '项目索引' }}</span></div>
-            <div class="issue-actions">
-              <button v-if="issue.nodeId" :disabled="!!ignoringIssue || navigating" @click="locate(issue.nodeId)">{{ issue.reason==='missing' && issue.part==='self' ? '查看上级' : '查看' }}</button>
-              <button class="issue-ignore" :disabled="!!ignoringIssue" @click="ignoreIssue(issue.issueId)"><LoaderCircle v-if="ignoringIssue===issue.issueId" class="spin"/>{{ ignoringIssue===issue.issueId ? '处理中' : '忽略告警' }}</button>
-            </div>
-          </div>
-          <button class="secondary modal-primary" :disabled="scanning || !!store.job || selectionGone || !!ignoringIssue" @click="modal=undefined;sync()"><RefreshCw/>重新核对当前分支</button>
-        </template>
         <div v-if="descriptionNode" class="detail-description" :inert="busy || dirty">
           <DirectoryDescription ref="description" :node="descriptionNode"/>
         </div>

@@ -61,6 +61,8 @@ fn offline_window() {
     }
     let commands = handler();
     let open_count = AtomicUsize::new(0);
+    let refresh_count = AtomicUsize::new(0);
+    let list_count = AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
     let app = tauri::Builder::default()
         .any_thread()
@@ -87,6 +89,19 @@ fn offline_window() {
             }
         })
         .invoke_handler(move |invoke| {
+            match invoke.message.command() {
+                "sync_scan" => { refresh_count.fetch_add(1, Ordering::SeqCst); }
+                "issues_list" => { list_count.fetch_add(1, Ordering::SeqCst); }
+                "issue_ignore" => panic!("Directory status must not dismiss records"),
+                "test_status_requests" => {
+                    invoke.resolver.resolve(json!({
+                        "refresh":refresh_count.load(Ordering::SeqCst),
+                        "list":list_count.load(Ordering::SeqCst)
+                    }));
+                    return true;
+                }
+                _ => {}
+            }
             if invoke.message.command() == "test_open_count" {
                 invoke.resolver.resolve(open_count.load(Ordering::SeqCst));
                 return true;
@@ -159,7 +174,7 @@ fn offline_window() {
                 let service = app.state::<Service>();
                 let st = service.inner.lock().unwrap();
                 let p = st.project.as_ref().unwrap();
-                let file = p.root.join("待忽略缺失.txt");
+                let file = p.root.join("外部移走.txt");
                 fs::write(&file, "present").unwrap();
                 let mut scan = Scan::start(p, &p.rid).unwrap();
                 while !scan.done() {
@@ -223,7 +238,7 @@ fn offline_window() {
                         .db
                         .prepare(
                             "SELECT n.name,n.state,n.index_mode,n.scan,
-                              (SELECT count(*) FROM issues i WHERE i.node_id=n.id AND i.reason='missing' AND i.ignored=0)
+                              (SELECT count(*) FROM issues i WHERE i.node_id=n.id AND i.reason='missing')
                              FROM nodes n WHERE n.name IN ('已索引目录','外部在线删.txt','外部离线删.txt','外部保留.txt','外部新建.txt') ORDER BY n.name",
                         )
                         .unwrap();
@@ -245,7 +260,7 @@ fn offline_window() {
                         "sessionId": p.session,
                         "rootId": p.rid,
                         "activeJobs": active_jobs,
-                        "issueCount": issue_count(p).unwrap(),
+                        "issueCount": p.issue_counts().unwrap().0,
                         "nodes": nodes,
                     })
                 } else {
@@ -282,7 +297,7 @@ fn offline_window() {
     assert!(result["error"].is_null());
     assert_eq!(result["runs"].as_array().unwrap().len(), 6);
     assert_eq!(result["canvas"], "ok");
-    assert_eq!(result["issueIgnored"].as_bool(), Some(true));
+    assert_eq!(result["silentMissing"].as_bool(), Some(true));
     for key in [
         "directoryBody",
         "ordinaryDirectoryBody",
@@ -300,7 +315,7 @@ fn offline_window() {
         "searchPages",
         "markdown",
         "importConflict",
-        "missingHistoryAlerts",
+        "missingSummary",
     ] {
         assert_eq!(
             result[key].as_bool(),
@@ -345,7 +360,7 @@ fn offline_window() {
         fs::read_to_string(target.join("已重命名.txt")).unwrap(),
         "外部修改"
     );
-    assert!(!target.join("待忽略缺失.txt").exists());
+    assert!(!target.join("外部移走.txt").exists());
     {
         let db = rusqlite::Connection::open_with_flags(
             target.join(".filemind"),
@@ -354,7 +369,7 @@ fn offline_window() {
         .unwrap();
         let state: String = db
             .query_row(
-                "SELECT state FROM nodes WHERE name='待忽略缺失.txt'",
+                "SELECT state FROM nodes WHERE name='外部移走.txt'",
                 [],
                 |r| r.get(0),
             )
@@ -378,12 +393,12 @@ fn offline_window() {
                 r.get(0)
             })
             .unwrap();
-        let active: i64 = db
-            .query_row("SELECT count(*) FROM issues WHERE ignored=0", [], |r| {
+        let missing: i64 = db
+            .query_row("SELECT count(*) FROM issues WHERE reason='missing'", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((ignored, active), (1, 0));
+        assert_eq!((ignored, missing), (0, 1));
     }
     {
         let db = rusqlite::Connection::open_with_flags(
@@ -407,14 +422,14 @@ fn offline_window() {
             )
             .unwrap();
         assert_eq!(created_state, "ok");
-        let active_missing: i64 = db
+        let missing: i64 = db
             .query_row(
                 "SELECT count(*) FROM issues i JOIN nodes n ON n.id=i.node_id WHERE n.name IN ('外部在线删.txt','外部离线删.txt') AND n.state='missing' AND i.reason='missing' AND i.ignored=0",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(active_missing >= 2, "active_missing={active_missing}");
+        assert_eq!(missing, 2);
     }
     assert!(!target.join("资料地址.url").exists());
     let bin = target.join(".filemind-recycle");

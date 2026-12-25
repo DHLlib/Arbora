@@ -89,6 +89,12 @@
     query('.open-root').click()
     await until(() => labels.has('parent.txt') && port && query('.workspace[aria-busy=false]'), 'canvas ready')
     const invoke = window.__TAURI_INTERNALS__.invoke
+    const statusRequests = () => invoke('test_status_requests')
+    const refreshKey = el => {
+      const event = new KeyboardEvent('keydown',{key:'F5',bubbles:true,cancelable:true})
+      el.dispatchEvent(event)
+      if (!event.defaultPrevented) throw Error('F5 allowed WebView reload')
+    }
     const canvas = query('canvas')
     const pointer = (type,point,el=query('canvas')) => el.dispatchEvent(new PointerEvent(type,{...point,bubbles:true,pointerId:4}))
     const singleClick = name => {
@@ -165,7 +171,9 @@
     await sleep(100)
     if(query('aside') || canvas.clientWidth < innerWidth - 2) throw Error('canvas is not full width')
     const openMenu = async name => {
-      await sleep(80)
+      // The directory card can still be collapsing after its DOM disappears.
+      // Use the painted node position once it stops moving.
+      await waitForNodeLayout(name)
       query('canvas').dispatchEvent(new MouseEvent('contextmenu',{...labels.get(name),button:2,bubbles:true}))
       await until(() => query('.node-menu[aria-label="节点操作"]') && query('.node-menu b')?.textContent===name, 'node menu for '+name)
     }
@@ -193,6 +201,10 @@
     description.value='项目用途'
     description.dispatchEvent(new Event('input',{bubbles:true}))
     await until(()=>query('.description-save:not(:disabled)'),'description changed')
+    const editingRequests = await statusRequests()
+    refreshKey(description)
+    if ((await statusRequests()).refresh!==editingRequests.refresh || description.value!=='项目用途')
+      throw Error('refresh interrupted a description edit')
     let upgraded=false
     try {
       window.confirm=message=>{upgraded=message.includes('升级');return upgraded}
@@ -385,18 +397,26 @@
     if (!query('.plan-paths').textContent.includes('资料地址.url')) throw Error('unexpected recycle target')
     query('.modal-primary.danger').click()
     await until(() => !query('.modal') && !query('.job-card'), 'recycle')
-    if(query('.issue-button em')) throw Error('unexpected issue before ignore test')
+    const checkSilentMissing = async expected => {
+      const before = await statusRequests()
+      query('.issue-button').click()
+      await until(() => query('.missing-summary')?.textContent.includes(expected.length+' 项'),
+        'missing entries summarized without alerts')
+      if(query('.issue-button .attention, .issue-row, .issue-ignore, .modal, .missing-list') ||
+        document.querySelectorAll('.missing-summary').length!==1 || (await statusRequests()).list!==before.list)
+        throw Error('unexpected alert or eager record lookup')
+      query('.missing-summary').click()
+      await until(() => expected.every(path => query('.missing-list')?.textContent.includes(path)),
+        'missing paths on demand')
+      if((await statusRequests()).list!==before.list+1 || document.querySelectorAll('.missing-list > div').length!==expected.length)
+        throw Error('duplicate missing records')
+      query('.missing-summary').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))
+      await until(() => !query('.status-panel') && !query('.issue-button .attention'), 'no action required')
+    }
+    if(query('.issue-button .attention')) throw Error('unexpected issue before external move')
     await invoke('test_park_missing')
-    await until(() => query('.issue-button em')?.textContent.trim()==='1', 'missing issue count')
-    query('.issue-button').click()
-    await until(() => document.querySelectorAll('.modal .issue-row').length===1, 'pending issue row')
-    if(!query('.issue-row .issue-ignore')) throw Error('missing ignore action')
-    query('.issue-row .issue-ignore').click()
-    await until(() => !query('.issue-row') && !query('.issue-button em') && query('.issue-button .lucide-check'), 'ignored alert clears badge')
-    if(document.querySelectorAll('.modal').length!==1) throw Error('ignore opened another modal')
-    query('.modal-close').click()
-    await until(() => !query('.modal') && query('.issue-button .lucide-check') && !query('.issue-button em'), 'badge stays clear after close')
-    result.issueIgnored=true
+    await checkSilentMissing(['.\\外部移走.txt'])
+    result.silentMissing=true
     result.canvas='ok'
 
     // External changes in an indexed directory must reconcile through the real
@@ -528,16 +548,23 @@
 
     await untilAsync(async () => {
       const s = await externalState()
-      return s.issueCount>=2 && nodeRow(s,'外部在线删.txt')?.missingIssues>0 &&
-        nodeRow(s,'外部离线删.txt')?.missingIssues>0 &&
-        query('.issue-button em')?.textContent.trim()===String(s.issueCount)
-    }, 'missing history drives active alerts')
-    const badgeCount = Number(query('.issue-button em').textContent.trim())
-    query('.issue-button').click()
-    await until(() => document.querySelectorAll('.modal .issue-row').length===badgeCount, 'retained missing alerts listed')
-    query('.modal-close').click()
-    await until(() => !query('.modal'), 'close retained alerts modal')
-    result.missingHistoryAlerts=true
+      return s.issueCount===0 && nodeRow(s,'外部在线删.txt')?.missingIssues===1 &&
+        nodeRow(s,'外部离线删.txt')?.missingIssues===1 && !query('.issue-button .attention')
+    }, 'online and offline deletions remain silent')
+    const prior = await statusRequests()
+    await until(() => query('.sync-button:not(:disabled)'), 'refresh available')
+    refreshKey(query('canvas'))
+    refreshKey(query('canvas'))
+    await untilAsync(async () => (await statusRequests()).refresh===prior.refresh+1 &&
+      query('.sync-button:not(:disabled)'), 'one refresh from F5')
+    query('.sync-button').click()
+    await untilAsync(async () => (await statusRequests()).refresh===prior.refresh+2 &&
+      query('.sync-button:not(:disabled)'), 'one-click refresh')
+    if (query('.modal') || query('.status-panel') || (await statusRequests()).list!==prior.list)
+      throw Error('refresh required interaction or loaded detail rows')
+    await checkSilentMissing(['已索引目录\\外部在线删.txt','已索引目录\\外部离线删.txt'])
+    if (query('.search-box input').value!=='外部') throw Error('status panel cleared search')
+    result.missingSummary=true
     // Exercise the actual IPC dispatcher. A late retry must reproduce the
     // original response even when a later save changed the file on disk.
     const {sessionId,rootId}=await externalState()

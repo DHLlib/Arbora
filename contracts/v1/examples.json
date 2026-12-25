@@ -538,5 +538,24 @@
       "apiVersion": 1, "requestId": "req-14",
       "data": { "revision": 4, "version": 2 }
     }
+  },
+  {
+    "command": "issues_list",
+    "args": {
+      "request": {
+        "apiVersion": 1, "requestId": "req-15",
+        "data": { "sessionId": "s2", "filter": "missing", "cursor": null, "limit": 50 }
+      }
+    },
+    "resolve": {
+      "apiVersion": 1, "requestId": "req-15",
+      "data": {
+        "revision": 5, "nextCursor": null,
+        "items": [
+          { "issueId": "m1", "nodeId": "doc", "part": "self", "reason": "missing",
+            "message": "节点在原位置缺失", "paths": ["资料/合同.pdf"] }
+        ]
+      }
+    }
   }
 ]

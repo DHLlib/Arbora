@@ -47,7 +47,7 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 
 `childCount: null` 表示尚未确定，`0` 表示已核实为空。`scan` 表示子项的扫描状态。`entryOnly` 返回 `excluded`，不会假装目录为空。文件未分配容器且未发生缺失时可返回 `complete` 和 0。`state` 为 `missing`、`inaccessible` 或 `conflict` 时只允许安全读取、核对和适用的修复操作。
 
-`nodes_children`、`childCount` 和 `nodes_search` 按当前可见路径返回结果。确认缺失的主体及其下级在分页前排除，仅伴生目录缺失时排除其下级并保留主体。忽略告警不影响可见性。`node_get` 仍可按原 ID 查询缺失记录和祖先，供定位上级和恢复使用。核对结果变化时会更新修订号并发送 `fm:tree-changed`，当前搜索也需刷新。
+`nodes_children`、`childCount` 和 `nodes_search` 按当前可见路径返回结果。确认缺失的主体及其下级在分页前排除，仅伴生目录缺失时排除其下级并保留主体。忽略告警不影响可见性。`node_get` 仍可按原 ID 查询缺失记录和祖先，供查询归属和核对使用。核对结果变化时会更新修订号并发送 `fm:tree-changed`，当前搜索也需刷新。
 
 ## 2. 命令清单
 
@@ -96,7 +96,7 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 | `content_write` | `Versioned + contentVersion, content` | `NodeResult + DocumentValue` | 同时核对两种版本和内容类型，保存并返回新快照。冲突时保留编辑草稿 |
 | `image_preview` | `Target + maxEdge` | `{ mime, base64 }` | 按需生成 PNG 预览。最长边 32–2048 像素，解码或输出超限返回 `UNSUPPORTED_CONTENT` |
 
-搜索分页使用 `nextCursor`，遇 `CURSOR_STALE` 从第一页重新读取。新版返回 `coverage`，按可见索引节点统计待核对、核对中、不完整、已排除的范围（`unscanned`、`scanning`、`incomplete`、`excluded`）。任一非零时 `partial=true`。可见冲突节点 `conflicts` 和未忽略告警 `issues` 单独统计，分页剩余量不影响覆盖判断。
+搜索分页使用 `nextCursor`，遇 `CURSOR_STALE` 从第一页重新读取。新版返回 `coverage`，按可见索引节点统计待核对、核对中、不完整、已排除的范围（`unscanned`、`scanning`、`incomplete`、`excluded`）。任一非零时 `partial=true`。可见冲突节点 `conflicts` 和待处理告警 `issues`（排除缺失与已忽略记录）单独统计，分页剩余量不影响覆盖判断。
 
 目录描述最长 4096 个 Unicode 标量值，不允许空字符，全空白按清除处理。只读、空值未变或取消均不升级。首次写入非空描述需要用户明确同意 `confirmUpgrade=true`，否则返回 `FORBIDDEN`。建表、切换到 SQLite 第 2 版和保存描述同事务完成。只支持第 1 版的客户端此后无法打开项目，清空描述也不会降级。原描述身份不符时须先核对，替换旧值还需 `confirmIdentity=true`，否则返回 `REPAIR_REQUIRED`。身份不明或状态异常时禁止写入。
 
@@ -112,12 +112,16 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 | `job_get` | `JobRef` | `Job` | 当前会话可查受理的变更、主动核对和初始扫描。监听或轮询触发的扫描只保留最近 32 个终态。项目重开后用新会话和原任务 ID 只可查仍需修复且能识别操作类型的任务，其余返回 `NOT_FOUND` |
 | `job_cancel` | `JobRef` | `Job` | 返回当前会话任务的取消状态。重复取消不会重复推进序号。不可取消阶段返回 `TOO_LATE`，已缓存终态则返回原终态 |
 | `sync_scan` | `Target` | `JobRef` | 文件核对所在目录的第一层，目录按索引模式核对当前分支，根表示全项目。同范围在途请求合并 |
-| `issues_list` | `Session + PageQuery` | `Page<Issue>` | 只返回未忽略（`ignored=0`）的缺失、歧义、不可访问和未完成操作。成功核对或重新关联后清除对应问题 |
-| `issue_ignore` | `Session + issueId` | `Snapshot`（`revision`） | 将指定告警持久化为已确认忽略。校验会话和 `issueId`，不存在时返回 `NOT_FOUND`。在事务内更新并推进 `project.revision`，随后发送 `fm:issues-changed` |
+| `issues_list` | `Session + PageQuery + filter?` | `Page<Issue>` | 默认 `active` 按 ID 分页读取未忽略的身份冲突、访问异常、操作中断和索引问题。显式传 `missing` 只读当前缺失记录。游标按类别隔离，切换类别时从首页开始 |
+| `issue_ignore` | `Session + issueId` | `Snapshot`（`revision`） | 兼容旧客户端，新版界面不调用。将指定告警持久化为已确认忽略。校验会话和 `issueId`，不存在时返回 `NOT_FOUND`。在事务内更新并推进 `project.revision`，随后发送 `fm:issues-changed` |
 | `appearance_get` | `{}` | `Appearance` | 读取本机应用设置，与项目关闭无关 |
 | `appearance_set` | `expectedVersion, theme, backgroundOpacity` | `Appearance` | 主题取 system、light、dark、forest。背景不透明度为 0–1，默认 1，不改变文字不透明度 |
 
-问题记录的 `ignored` 标记取 0 或 1，默认 0。`project_state.issueCount`、`fm:issues-changed.count` 和 `issues_list` 都只统计 `ignored=0` 的记录。忽略只确认告警，不删除磁盘文件、节点或父子关系，也不改变节点的真实 `state`。扫描仍发现同一节点同一 `(part, reason)` 问题时保留原问题行及其忽略状态，不重复生成未忽略记录；问题恢复或被扫描解决时删除该行并清除忽略状态，以后再次发生缺失会作为新问题重新告警。旧版 v1 索引在打开时于事务内执行 `ALTER TABLE issues ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0 CHECK (ignored IN (0,1))` 原地升级，既有问题默认未忽略，`user_version` 保持 1。
+普通缺失沿用 `issues.reason='missing'` 记录当前状态。同一主体或伴生目录持续缺失时复用原记录，重新核实存在后删除该行。新增可选响应字段 `project_state.missingCount` 汇总全项目缺失项，包含旧客户端已忽略的缺失记录。核对不写入用户忽略标记。旧客户端可跳过此字段。
+
+打开「目录状态」时按需读取问题。用户展开缺失汇总后才发送 `filter='missing'`。桌面每次请求 50 条，项目修订变化时丢弃旧页和在途响应。原有 `paths_json` 提供路径时保留其内容，否则按索引父链和实际伴生目录名计算相对路径。读取列表不会探测磁盘、创建目录或修改索引。
+
+`project_state.issueCount`、`fm:issues-changed.count`、`nodes_search.coverage.issues` 和 `issues_list` 的默认分页只统计 `ignored=0 AND reason<>'missing'` 的待处理告警。过滤在分页前完成。其他问题的忽略状态随当前问题保留，问题解决后删除。较早的 v1 库缺少 `ignored` 列时仍在打开事务内补列，默认值为 0。此次调整无需新增列、改写既有问题行或升级索引格式。
 
 ## 3. 变更意图与提交规则
 
@@ -145,7 +149,7 @@ Vue 调用 `invoke(command, { request: { apiVersion: 1, requestId, data } })`。
 | `fm:sources-dropped` | `{ sources, position? }` | 只发给接收拖放的窗口。`position` 为窗口物理像素坐标，用于定位画布暂存卡片。连线选定父节点后才调用 `change_preview` |
 | `fm:tree-changed` | `sessionId, revision, origin, changedIds, parentIds, removedIds, reset` | changedIds 重取，parentIds 重读子页，removedIds 移出缓存。总 ID 超过 500 时置 reset 并清空三数组 |
 | `fm:job-changed` | `Job` | 按 sessionId、jobId 和递增 seq 去重。进度最多每秒 10 次，终态立即发出。丢消息可用 job_get 核对，过期的后台扫描可通过 project_state 刷新现状 |
-| `fm:issues-changed` | `sessionId, revision, count` | `count` 为未忽略问题数。更新问题数，按需重新分页。不得推进树的消费游标 |
+| `fm:issues-changed` | `sessionId, revision, count` | `count` 为待处理告警数，不含普通缺失。更新问题数，按需重新分页。不得推进树的消费游标 |
 | `fm:appearance-changed` | `Appearance` | 按本机设置版本去重，刷新主题变量并重绘可见画布 |
 
 每次项目修订提交后必发一条树事件，只有问题清单发生变化时也发送空 ID 数组。消费者丢弃旧会话和已消费的树版本。发现修订跳号、reset 或任务成功版本迟迟未收到时，读取 `project_state` 并重新获取当前可见分页。恢复焦点时核对修订号。命令结果与事件可能先后倒置，不能依赖送达顺序。

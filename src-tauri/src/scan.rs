@@ -223,12 +223,12 @@ fn sync_entry_issues(db: &Connection, uid: &str, has_issues: bool, mut observed:
         let subject = if part == "self" { "节点" } else { "伴生目录" };
         let detail = match reason {
             "missing" => "在原位置缺失",
-            "replaced" => "身份已变化",
-            "ambiguous" => "有多个可能的匹配项",
-            _ => "未能访问",
+            "replaced" => "身份已变化，请核对原位置",
+            "ambiguous" => "有多个可能的匹配项，请核对原位置",
+            _ => "未能访问，请核对原位置",
         };
         db.prepare_cached("INSERT INTO issues(id,node_id,part,reason,message,paths_json) VALUES(?,?,?,?,?, '[]')")?
-            .execute(params![id(),uid,part,reason,format!("{subject}{detail}，请核对原位置")])?;
+            .execute(params![id(),uid,part,reason,format!("{subject}{detail}")])?;
         dirty = true;
     }
     Ok(dirty)

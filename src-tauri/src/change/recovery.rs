@@ -227,9 +227,9 @@ impl Project {
             if self.original_in_place(log).is_ok() {
                 "原件已在原位置。暂存目录仍需核对，请移出需要保留的额外内容，再重新打开项目"
             } else if log["recycled"] == true {
-                "目标已回收，索引未完成更新。请核对回收站和原位置，恢复原件后重新打开项目"
+                "目标已回收，索引未完成更新。请检查回收站和原位置。若已手动移回原件，请重新打开项目"
             } else {
-                "回收中断，请核对原位置、暂存目录与回收站。保留同名文件，恢复原件后重新打开项目"
+                "回收中断，请检查原位置、暂存目录与回收站。不要覆盖同名文件。若已手动移回原件，请重新打开项目"
             }
         } else if let Some(draft) = self.staged_draft(log).filter(|_| published) {
             paths.push(draft);
