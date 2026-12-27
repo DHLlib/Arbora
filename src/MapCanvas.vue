@@ -548,7 +548,7 @@ function refresh(switching=false){
  ctx.font=canvasFont
  const nodeId=note.value?.node?.nodeId
  positionTree(layout(store.project.root,store.children,s=>ctx.measureText(s).width,
-   editing.value?{parentId:draftParent.value,width:(draftKind.value==='text'?368:editorWidth)/scale.value,
+   editing.value?{parentId:draftParent.value,kind:draftKind.value,width:(draftKind.value==='text'?368:editorWidth)/scale.value,
      height:(draftKind.value==='text'?noteHeight:draftKind.value==='url'?100:60)/scale.value}:undefined,
    nodeId?{nodeId,width:noteWidth()/scale.value,height:noteHeight/scale.value}:undefined,
    {mode:mode.value,width,height,decisions}),switching)

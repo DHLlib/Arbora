@@ -138,14 +138,15 @@ for (const [branches, count] of [[6, 7], [18, 2], [1, 42]]) {
 }
 
 for (const mode of ['vertical', 'compact'] as const) {
-  test(`${mode} preserves sibling order across columns and links each row to its own column`, () => {
+  test(`${mode} preserves sibling order and links each item to its own column`, () => {
     const { root, tree } = sample(18, 2)
     const state = session(mode)
     const boxes = layout(root, tree, measure, undefined, undefined, state)
     const dirs = boxes.filter(b => b.node.parentId === 'root')
     const { columns, flow } = state.decisions.get('root')!
     assert.equal(flow, mode)
-    assert.ok(columns > 1 && columns < dirs.length)
+    if (mode === 'vertical') assert.equal(columns, dirs.length)
+    else assert.ok(columns > 1 && columns < dirs.length)
     assert.deepEqual(ids(dirs), tree.root.map(d => d.nodeId))
     for (const [i, dir] of dirs.entries()) {
       const children = boxes.filter(b => b.node.parentId === dir.node.nodeId)
@@ -169,6 +170,62 @@ for (const mode of ['vertical', 'compact'] as const) {
     assertSeparate(boxes)
   })
 }
+
+test('vertical puts every loaded directory in its own column, even on a narrow canvas and after paging', () => {
+  const { root, tree } = sample(104, 0)
+  const all = tree.root
+  const state = session('vertical', 360, 640)
+  for (const count of [1, 4, 7, 100, 104, 5]) {
+    tree.root = all.slice(0, count)
+    const boxes = layout(root, tree, measure, undefined, undefined, state)
+    const dirs = boxes.slice(1)
+    assert.equal(state.decisions.get('root')?.columns, count)
+    assert.deepEqual(ids(dirs), tree.root.map(n => n.nodeId))
+    assert.ok(dirs.every((d, i) => d.y === dirs[0].y && !d.previous && (!i || d.x > dirs[i - 1].x)))
+    assertSeparate(boxes)
+    assert.deepEqual(boxes, layout(root, tree, measure, undefined, undefined, session('vertical', 2400)))
+  }
+})
+
+test('vertical reserves a column for each nested directory even when files are interleaved', () => {
+  const { root, tree } = sample(2, 0)
+  const dirs = ['a', 'b', 'c', 'd'].map(id => folder(id, 'd2', 0))
+  const [a, b, c, d] = dirs
+  const [first, second] = files('d2', 2)
+  tree.d2 = [first, a, second, b, c, d]
+  tree.root[0].childCount = tree.d2.length
+  tree.a = files('a', 8)
+  a.childCount = tree.a.length
+  const state = session('vertical', 360)
+  const boxes = layout(root, tree, measure, undefined, undefined, state)
+  const siblings = boxes.filter(b => b.node.parentId === 'd2')
+  const headers = siblings.filter(b => b.node.kind === 'directory')
+  assert.deepEqual(ids(siblings), tree.d2.map(n => n.nodeId))
+  assert.equal(state.decisions.get('d2')?.columns, 4)
+  assert.equal(new Set(siblings.map(b => b.x)).size, 4)
+  assert.ok(headers.every((b, i) => b.rail === 'header' && b.y === headers[0].y && (!i || b.x > headers[i - 1].x)))
+  for (const file of siblings.filter(b => b.slim)) {
+    const header = headers.find(b => b.x === file.x)!
+    assert.equal(file.previous, header.node.nodeId)
+    assert.ok(top(file) > bottom(header))
+  }
+  assert.equal(new Set(boxes.filter(b => b.node.parentId === 'a').map(b => b.x)).size, 1)
+  assertSeparate(boxes)
+})
+
+test('only a directory draft adds a column in vertical mode', () => {
+  const { root, tree } = sample(4, 0)
+  const state = session('vertical')
+  const draw = (kind?: NodeView['kind']) => layout(root, tree, measure,
+    kind && { parentId: 'root', kind, width: 318, height: 60 }, undefined, state)
+  const original = draw()
+  for (const kind of ['directory', 'text'] as const) {
+    const boxes = draw(kind)
+    assert.equal(new Set(boxes.slice(1).map(b => b.x)).size, kind === 'directory' ? 5 : 4)
+    assertSeparate(boxes)
+  }
+  assert.deepEqual(draw(), original)
+})
 
 test('compact wraps files in their original order and fits fewer columns for long names', () => {
   const root = folder('root', null, 42)

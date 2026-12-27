@@ -19,12 +19,21 @@ export interface Box {
 }
 export const placeholderId = 'draft-child'
 const horizontal: Arrangement = {flow:'horizontal', columns:1, pitch:0}
+const directoryPitch=292
 
-// Only inspect a page already available to the renderer. Unknown child counts
+// Only inspect children already available to the renderer. Unknown child counts
 // tell us nothing about depth. Do not fetch or measure names to make a choice.
 export function chooseBranch(mode:LayoutMode, list:readonly NodeView[], width:number,
   height:number, depth:number, insideColumn:boolean, knownCount:number|null):Arrangement {
-  if(mode==='horizontal'||!list.length||width<=0||height<=0)return horizontal
+  if(mode==='horizontal'||!list.length)return horizontal
+  if(mode==='vertical'){
+    // Every visible directory heads a column, including inside another column.
+    // The total child count can include files and pages we haven't loaded yet.
+    let directories=0
+    for(const node of list)if(node.kind==='directory')directories++
+    return {flow:'vertical',columns:Math.max(1,directories),pitch:directories>1?directoryPitch:0}
+  }
+  if(width<=0||height<=0)return horizontal
   const sample=Math.min(100,list.length)
   let folders=0, longest=0, largest=0, small=0
   for(let i=0;i<sample;i++){
@@ -40,7 +49,7 @@ export function chooseBranch(mode:LayoutMode, list:readonly NodeView[], width:nu
   const broad=folders*2>=sample, crowded=size*66>height-140
   const multi=width>=550 && size>=2
   let flow:Flow
-  if(mode==='vertical'||mode==='compact')flow=mode
+  if(mode==='compact')flow=mode
   else if(mode==='mixed'){
     flow=depth===0&&multi?'vertical':broad&&size<=5?'horizontal':'compact'
   }else if(insideColumn){
@@ -52,7 +61,7 @@ export function chooseBranch(mode:LayoutMode, list:readonly NodeView[], width:nu
   }else if(crowded||size>=12)flow='compact'
   else return horizontal
   if(flow==='horizontal')return horizontal
-  const goal=flow==='vertical'||broad?Math.max(292,Math.min(360,140+longest*10))
+  const goal=flow==='vertical'||broad?Math.max(directoryPitch,Math.min(360,140+longest*10))
       :Math.max(224,Math.min(336,104+longest*11))
   const capacity=Math.max(1,Math.floor(width/goal))
   const columns=insideColumn||size===1?1:Math.min(size,capacity,broad&&size<=6?3:6)
@@ -76,8 +85,9 @@ interface Pending {
   insideColumn:boolean
 }
 export function layout(root:NodeView, children:Record<string,NodeView[]>, measure:(s:string)=>number,
-  draft?: {parentId:string; height:number; width?:number}, expanded?: {nodeId:string; width:number; height:number},
+  draft?: {parentId:string; kind?:NodeView['kind']; height:number; width?:number}, expanded?: {nodeId:string; width:number; height:number},
   session?:LayoutSession) {
+  const vertical=session?.mode==='vertical'
   const order:Branch[]=[], seen=new Set<string>()
   const stack:Pending[]=[{node:root,depth:0,color:-1,available:(session?.width??0)-64,insideColumn:false}]
   while(stack.length){
@@ -92,27 +102,27 @@ export function layout(root:NodeView, children:Record<string,NodeView[]>, measur
     const w=editor?.width??Math.max(headerWidth,Math.min(292,Math.max(128,Math.ceil(nameWidth??0)+(slim?60:74))))
     const h=editor?.height??(!parent?52:incoming==='horizontal'?44:slim?26:34)
     const box:Box={node:n,x:0,y:0,w,h,color,slim,nameWidth}
-    if(parent&&incoming!=='horizontal'){
-      const previous=parent.children[parent.children.length-parent.plan.columns]
-      box.rail=previous?'continue':parent.plan.pitch?'header':'indent'
-      box.previous=previous?.box.node.nodeId
-    }
+    if(parent&&incoming!=='horizontal')box.rail=parent.plan.pitch?'header':'indent'
     const branch:Branch={box,children:[],plan:horizontal,width:w,height:0,head:0}
     parent?.children.push(branch)
     order.push(branch)
-    let list=n.collapsed?[]:children[n.nodeId]??[]
-    if(session&&list.length){
-      let plan=session.decisions.get(n.nodeId)
-      if(!plan){
-        plan=chooseBranch(session.mode,list,available,session.height,depth,insideColumn,n.childCount)
-        session.decisions.set(n.nodeId,plan)
-      }
-      branch.plan=plan
-    }
+    const loaded=n.collapsed?[]:children[n.nodeId]??[]
+    let list=loaded
     if(draft?.parentId===n.nodeId){
       list=list.slice()
       list.splice(list.length>6?Math.ceil(list.length/2):list.length,0,
-        {...n,nodeId:placeholderId,parentId:n.nodeId,collapsed:true,name:'',title:''})
+        {...n,nodeId:placeholderId,parentId:n.nodeId,kind:draft.kind??n.kind,container:null,collapsed:true,name:'',title:''})
+    }
+    // Manual columns follow additions, removals and drafts. Keep the other
+    // modes' first decision stable, independent of temporary editors.
+    const inputs=vertical?list:loaded
+    if(session&&inputs.length){
+      let plan=vertical?undefined:session.decisions.get(n.nodeId)
+      if(!plan){
+        plan=chooseBranch(session.mode,inputs,available,session.height,depth,insideColumn,n.childCount)
+        session.decisions.set(n.nodeId,plan)
+      }
+      branch.plan=plan
     }
     const {flow,columns,pitch}=branch.plan
     const budget=flow==='horizontal'?available-w-78:columns>1?pitch-36:available-32
@@ -146,22 +156,32 @@ export function layout(root:NodeView, children:Record<string,NodeView[]>, measur
       }
     }else{
       const lanes=Math.min(items.length,plan.columns)
+      // Reserve the header row even when files occur between directories.
+      // Only the placement order changes, never traversal or selection order.
+      const cells=vertical&&lanes>1&&lanes<items.length
+        ?items.filter(c=>c.box.node.kind==='directory').concat(items.filter(c=>c.box.node.kind!=='directory'))
+        :items
       const sizes=new Array<number>(lanes).fill(plan.pitch)
       const totals=new Array<number>(lanes).fill(0)
       const grid=plan.pitch>0
       const inset=grid?24:32
-      for(let j=0;j<items.length;j++){
+      for(let j=0;j<cells.length;j++){
         const k=j%lanes
-        sizes[k]=Math.max(sizes[k],items[j].width+inset+(grid?24:0))
+        sizes[k]=Math.max(sizes[k],cells[j].width+inset+(grid?24:0))
       }
       const starts=[0]
       for(let k=1;k<lanes;k++)starts.push(starts[k-1]+sizes[k-1])
       b.width=Math.max(box.w,starts[lanes-1]+sizes[lanes-1])
-      b.head=box.h/2+2
+      // Keep expanded headers level with their collapsed siblings.
+      b.head=box.h/2+(vertical&&box.rail==='header'?padding/2:2)
       if(grid&&!box.node.parentId)box.x=(b.width-box.w)/2
       const y=box.h+(grid?34:8)
-      for(let j=0;j<items.length;j++){
-        const k=j%lanes,child=items[j]
+      for(let j=0;j<cells.length;j++){
+        const k=j%lanes,child=cells[j]
+        if(j>=lanes){
+          child.box.rail='continue'
+          child.box.previous=cells[j-lanes].box.node.nodeId
+        }
         child.box.x+=starts[k]+inset
         child.box.y+=y+totals[k]
         totals[k]+=child.height
