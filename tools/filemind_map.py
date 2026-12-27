@@ -1,4 +1,4 @@
-"""Query a FileMind index without opening a FileMind session."""
+"""Query a Arbora index without opening a Arbora session."""
 
 import argparse
 import base64
@@ -74,10 +74,10 @@ class Map:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA temp_store=MEMORY")
         db.execute("BEGIN")
-        require(db.execute("PRAGMA application_id").fetchone()[0] == 0x464D4E44, "非 FileMind 索引")
+        require(db.execute("PRAGMA application_id").fetchone()[0] == 0x464D4E44, "非 Arbora 索引")
         self.version = db.execute("PRAGMA user_version").fetchone()[0]
         if self.version not in (1, 2):
-            raise QueryError("UNSUPPORTED_VERSION", "仅支持 FileMind 索引 v1 和 v2")
+            raise QueryError("UNSUPPORTED_VERSION", "仅支持 Arbora 索引 v1 和 v2")
         # Older SQLite versions reject the v1 json_valid CHECK under trusted_schema=OFF.
         # Parse the schema first, then disable trust before any table query.
         tables = {r["name"]: r["type"] for r in db.execute("PRAGMA main.table_list")}
@@ -296,7 +296,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def parse(argv):
-    parser = Parser(description="只读查询已有的 FileMind 地图，输出 UTF-8 JSON")
+    parser = Parser(description="只读查询已有的 Arbora 地图，输出 UTF-8 JSON")
     parser.add_argument("project", help="包含 .filemind 的根目录")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("root", "get", "children", "search", "map", "issues"):

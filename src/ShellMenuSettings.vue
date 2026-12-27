@@ -46,9 +46,9 @@ onMounted(() => {
       </template>
       <button v-else type="button" class="secondary" :disabled="busy" @click="update()">重新读取</button>
     </div>
-    <p>右键点击文件夹或文件夹内的空白处，选择「用 FileMind 打开」。Windows 11 可能需先点「显示更多选项」。</p>
-    <p v-if="menu?.needsRepair">菜单不完整或程序位置已变化。修复后将使用当前的 FileMind。</p>
-    <p v-else>移动便携版后，请在新位置打开 FileMind，回到这里修复菜单。</p>
+    <p>右键点击文件夹或文件夹内的空白处，选择「用 Arbora 打开」。Windows 11 可能需先点「显示更多选项」。</p>
+    <p v-if="menu?.needsRepair">菜单不完整或程序位置已变化。修复后将使用当前的 Arbora。</p>
+    <p v-else>安装版首次安装时自动开启，升级时保留你的选择。便携版可手动开启，移动后可在这里修复。</p>
     <p v-if="error" role="alert">{{ error }}</p>
   </section>
 </template>

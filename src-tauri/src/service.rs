@@ -820,7 +820,7 @@ impl Service {
                 && crate::platform::low_integrity()
             {
                 Fault(error.0, format!(
-                    "{}\nFileMind 正以低完整性运行。请将原 ZIP 重新解压到个人「下载」文件夹，再从那里启动 FileMind.exe。",
+                    "{}\nArbora 正以低完整性运行。请将原 ZIP 重新解压到个人「下载」文件夹，再从那里启动 Arbora。",
                     error.1
                 ))
             } else {
@@ -1000,11 +1000,11 @@ fn startup_failed(error: impl std::fmt::Display) -> ! {
     } else {
         "请检查应用数据目录的写入权限和 WebView2 运行时。"
     };
-    let message = format!("无法打开 FileMind 窗口。{hint}\n\n{error}");
+    let message = format!("无法打开 Arbora 窗口。{hint}\n\n{error}");
     eprintln!("{message}");
     rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
-        .set_title("FileMind 启动失败")
+        .set_title("Arbora 启动失败")
         .set_description(message)
         .show();
     std::process::exit(1)

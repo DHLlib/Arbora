@@ -50,12 +50,7 @@ svg { width: 18px; height: 18px; stroke-width: 1.8; flex: 0 0 auto; }
 .app-shell { height: 100%; background: rgb(var(--bg-rgb) / var(--background-opacity)); color: var(--ink); }
 .topbar { height: 62px; display: flex; align-items: center; gap: 24px; padding: 0 22px; background: rgb(var(--bg-rgb) / var(--background-opacity)); border-bottom: 1px solid var(--line); position: relative; z-index: 20; }
 .brand { display: flex; align-items: center; gap: 10px; border: 0; background: none; font-size: 19px; font-weight: 750; letter-spacing: -.5px; padding: 5px 0; }
-.brand-mark { width: 29px; height: 29px; position: relative; display: block; }
-.brand-mark i { position: absolute; width: 9px; height: 9px; background: var(--brand); border-radius: 3px; left: 1px; top: 10px; }
-.brand-mark i:nth-child(2) { left: 18px; top: 1px; }
-.brand-mark i:nth-child(3) { left: 18px; top: 19px; }
-.brand-mark::before, .brand-mark::after { content: ''; position: absolute; width: 12px; height: 1.5px; background: var(--brand); left: 8px; top: 9px; transform: rotate(-28deg); transform-origin: left; }
-.brand-mark::after { top: 20px; transform: rotate(28deg); }
+.brand-mark { width: 32px; height: 32px; display: block; }
 .home-link { flex: none; display: inline-flex; gap: 5px; align-items: center; background: transparent; border: 0; padding: 7px 9px; border-radius: 8px; font-size: 12px; color: var(--muted); }
 .home-link:hover { color: var(--brand); background: var(--soft); }
 .project-path { min-width: 0; display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; max-width: 200px; }

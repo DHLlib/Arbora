@@ -33,7 +33,7 @@ mod menu {
     use crate::disk::{err, R};
 
     pub const OWNER: &str = "com.filemind.desktop.open-folder";
-    pub const LABEL: &str = "用 FileMind 打开";
+    pub const LABEL: &str = "用 Arbora 打开";
     pub(super) const KEYS: [&str; 2] = [
         r"Software\Classes\Directory\shell\FileMind.OpenFolder",
         r"Software\Classes\Directory\Background\shell\FileMind.OpenFolder",
@@ -43,6 +43,7 @@ mod menu {
     pub struct Entry {
         pub owner: Option<String>,
         pub label: Option<String>,
+        pub icon: Option<String>,
         pub command: Option<String>,
         pub extra: bool,
     }
@@ -56,7 +57,7 @@ mod menu {
     // No persistent preference: both verbs are read and changed as one unit.
     pub trait Registry {
         fn read(&self, path: &str) -> R<Option<Entry>>;
-        fn install(&mut self, path: &str, command: &str, new: bool) -> R<()>;
+        fn install(&mut self, path: &str, command: &str, icon: &str, new: bool) -> R<()>;
         fn remove(&mut self, path: &str) -> R<()>;
         fn commit(self) -> R<()>;
     }
@@ -95,11 +96,14 @@ mod menu {
                 Some(commands(path)?)
             }
         };
+        // Icon is a resource location, not a command. Keep literal percent signs.
+        let icon = exe.map(|path| format!(r#""{path}",0"#));
         let current = [0, 1].map(|i| {
             owned[i]
                 && entries[i].as_ref().is_some_and(|entry| {
                     !entry.extra
                         && entry.label.as_deref() == Some(LABEL)
+                        && entry.icon == icon
                         && expected
                             .as_ref()
                             .is_some_and(|cmd| entry.command.as_ref() == Some(&cmd[i]))
@@ -126,9 +130,9 @@ mod menu {
             if tx.read(key)? != entries[i] {
                 return err("SOURCE_CHANGED", "右键菜单已变化，请重新检查");
             }
-            if let Some(cmd) = &expected {
+            if let (Some(cmd), Some(icon)) = (&expected, &icon) {
                 if !current[i] {
-                    tx.install(key, &cmd[i], entries[i].is_none())?;
+                    tx.install(key, &cmd[i], icon, entries[i].is_none())?;
                 }
             } else if owned[i] {
                 tx.remove(key)?;
@@ -156,7 +160,7 @@ mod menu {
             fn read(&self, path: &str) -> R<Option<Entry>> {
                 Ok(self.staged.get(path).cloned())
             }
-            fn install(&mut self, path: &str, command: &str, new: bool) -> R<()> {
+            fn install(&mut self, path: &str, command: &str, icon: &str, new: bool) -> R<()> {
                 assert_eq!(new, !self.staged.contains_key(path));
                 if path == self.fail_on {
                     return err("ACCESS_DENIED", "模拟写入失败");
@@ -166,6 +170,7 @@ mod menu {
                     Entry {
                         owner: Some(OWNER.into()),
                         label: Some(LABEL.into()),
+                        icon: Some(icon.into()),
                         command: Some(command.into()),
                         extra: false,
                     },
@@ -211,6 +216,32 @@ mod menu {
             );
             for invalid in ["", "a\"b", "a\0b", "a\nb"] {
                 assert!(commands(invalid).is_err());
+            }
+        }
+
+        #[test]
+        fn both_icons_use_the_literal_exe_path_and_are_repairable() {
+            let mut db = Entries::new();
+            let exe = r"D:\工具, 100% 新版\Arbora.exe";
+            apply(mock(&mut db), Some(exe), Some(true)).unwrap();
+            for key in KEYS {
+                assert_eq!(
+                    db[key].icon.as_deref(),
+                    Some(r#""D:\工具, 100% 新版\Arbora.exe",0"#)
+                );
+                assert!(db[key].command.as_ref().unwrap().contains("100%%"));
+            }
+            let valid = db.clone();
+            for key in KEYS {
+                for damage in [None, Some(String::new()), Some(r#""C:\old.exe",0"#.into())] {
+                    db.get_mut(key).unwrap().icon = damage;
+                    assert_eq!(
+                        apply(mock(&mut db), Some(exe), None).unwrap(),
+                        (false, true)
+                    );
+                    apply(mock(&mut db), Some(exe), Some(true)).unwrap();
+                    assert_eq!(db, valid);
+                }
             }
         }
 
@@ -582,8 +613,10 @@ mod registry {
                 }));
             }
             let label = key.value("")?;
+            let icon = key.value("Icon")?;
             let child = self.open(&format!(r"{path}\command"))?;
-            let mut extra = key.extra(child.is_some() as u32, 1 + label.is_some() as u32)?;
+            let values = 1 + label.is_some() as u32 + icon.is_some() as u32;
+            let mut extra = key.extra(child.is_some() as u32, values)?;
             let command = if let Some(child) = child {
                 let command = child.value("")?;
                 extra |= child.extra(0, command.is_some() as u32)?;
@@ -594,12 +627,13 @@ mod registry {
             Ok(Some(Entry {
                 owner,
                 label,
+                icon,
                 command,
                 extra,
             }))
         }
 
-        fn install(&mut self, path: &str, command: &str, new: bool) -> R<()> {
+        fn install(&mut self, path: &str, command: &str, icon: &str, new: bool) -> R<()> {
             let (key, created) = self.create(path)?;
             if created != new || (!created && key.value(MARKER)?.as_deref() != Some(OWNER)) {
                 return err("SOURCE_CHANGED", "右键菜单已变化，请重新检查");
@@ -608,6 +642,7 @@ mod registry {
                 key.put(MARKER, OWNER)?;
             }
             key.put("", LABEL)?;
+            key.put("Icon", icon)?;
             self.create(&format!(r"{path}\command"))?.0.put("", command)
         }
 

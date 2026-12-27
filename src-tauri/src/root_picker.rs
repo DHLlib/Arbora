@@ -67,7 +67,7 @@ fn obtain(owner: HWND, initial: Option<&OsStr>) -> Option<PathBuf> {
         return None;
     }
 
-    let detail = wide(OsStr::new("选择要由 FileMind 解析和整理的根文件夹"));
+    let detail = wide(OsStr::new("选择要由 Arbora 解析和整理的根文件夹"));
     let initial = initial.map(wide);
     let mut display = [0u16; 260];
     let browse = BROWSEINFOW {
@@ -115,7 +115,7 @@ pub fn pick(app: &AppHandle) -> R<Option<PathBuf>> {
     // This command runs on a blocking worker outside the project lock. Creating
     // the legacy folder browser here gives it its own STA message loop and avoids
     // waiting behind UI-thread work. Passing the window as owner keeps it modal
-    // and in front of FileMind even though the calling threads are different.
+    // and in front of Arbora even though the calling threads are different.
     let owner = app
         .get_webview_window("main")
         .and_then(|window| window.hwnd().ok())

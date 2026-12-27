@@ -138,7 +138,7 @@ impl Clipboard {
             .and_then(|window| window.hwnd().ok())
             .map(|hwnd| hwnd.0)
             .filter(|hwnd| !hwnd.is_null())
-            .ok_or_else(|| Fault("IO_ERROR", "无法获取主窗口，请重新打开 FileMind".into()))?;
+            .ok_or_else(|| Fault("IO_ERROR", "无法获取主窗口，请重新打开 Arbora".into()))?;
         for delay in [0, 5, 10, 20, 40, 80] {
             if delay != 0 {
                 thread::sleep(Duration::from_millis(delay));

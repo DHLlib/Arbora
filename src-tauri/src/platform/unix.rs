@@ -25,7 +25,7 @@ pub fn safe(s: &str) -> R<()> {
     {
         return err(
             "INVALID_ARGUMENT",
-            "索引不支持此名称或路径，或名称使用了 FileMind 保留前缀",
+            "索引不支持此名称或路径，或名称使用了 Arbora 保留前缀",
         );
     }
     Ok(())
@@ -193,7 +193,7 @@ pub fn reject_running(source: &Path) -> R<()> {
 
 pub fn pick(app: &tauri::AppHandle) -> R<Option<PathBuf>> {
     use tauri::Manager;
-    let mut dialog = rfd::FileDialog::new().set_title("选择 FileMind 项目根文件夹");
+    let mut dialog = rfd::FileDialog::new().set_title("选择 Arbora 项目根文件夹");
     if let Some(window) = app.get_webview_window("main") {
         dialog = dialog.set_parent(&window);
     }

@@ -1,4 +1,4 @@
-# FileMind 前后端接口契约 v1
+# Arbora 前后端接口契约 v1
 
 本契约定义离线桌面客户端内部的 Vue ↔ Rust 通信。所有调用经 Tauri 2 IPC，无 HTTP 服务、端口或远程账号。接口版本为 1，独立于 SQLite 的 `user_version`。配套 [技术设计](FileMind-Design.md)、[类型定义](contracts/v1/ipc.ts)、[可复用报文](contracts/v1/examples.json)、[基础结构](contracts/v1/index.sql) 和 [目录描述升级脚本](contracts/v2/descriptions.sql)。
 

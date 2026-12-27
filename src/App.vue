@@ -714,8 +714,8 @@ onUnmounted(() => {
   <main class="app-shell">
     <header class="topbar" :inert="!!modal || busy || picking || closing">
       <button class="brand" title="返回导图" :disabled="map?.editing" @click="map?.fit()">
-        <span class="brand-mark"><i/><i/><i/></span>
-        <span>FileMind</span>
+        <img class="brand-mark" src="../src-tauri/icons/64x64.png" alt="" draggable="false">
+        <span>Arbora</span>
       </button>
       <template v-if="store.project">
         <button class="home-link" title="关闭当前项目并返回首页" @click="closeProject"><ArrowLeft :size="15"/>返回首页</button>
@@ -957,7 +957,7 @@ onUnmounted(() => {
         </template>
 
         <template v-else-if="modal==='settings'">
-          <p class="eyebrow">FILEMIND</p><h2>设置</h2>
+          <p class="eyebrow">Arbora</p><h2>设置</h2>
           <label class="field-label">系统配色</label>
           <div class="theme-grid"><button v-for="theme in (['system','light','dark','forest'] as Theme[])" :key="theme" :class="['theme-'+theme,{selected:store.appearance.theme===theme}]" @click="setAppearance(theme)"><i/><span>{{ {system:'跟随系统',light:'明亮',dark:'深色',forest:'森林'}[theme] }}</span><Check v-if="store.appearance.theme===theme"/></button></div>
           <template v-if="windowTransparency">

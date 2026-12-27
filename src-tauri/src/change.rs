@@ -74,7 +74,7 @@ fn actual_tree(root: &Path, starts: Vec<PathBuf>) -> R<(String, Vec<PathBuf>)> {
                 let child = entry?.path();
                 let child_name = name(&child)?;
                 if child_name.eq_ignore_ascii_case(".filemind") {
-                    return err("FORBIDDEN", "分支中包含另一个 FileMind 项目，已停止操作");
+                    return err("FORBIDDEN", "分支中包含另一个 Arbora 项目，已停止操作");
                 }
                 safe(&child_name)?;
                 normal(&child)?;
@@ -497,7 +497,7 @@ impl Project {
                 let before = stamp(&s)?;
                 if s.is_dir() {
                     if s.join(".filemind").try_exists()? {
-                        return err("FORBIDDEN", "不能嵌套导入 FileMind 项目");
+                        return err("FORBIDDEN", "不能嵌套导入 Arbora 项目");
                     }
                     fs::create_dir(&d)?;
                     staging.track(&d)?;

@@ -5,7 +5,7 @@ import {ref,computed} from 'vue'
 import type {Command,Commands,Events,Payload,Success,NodeView,Job,Project,Change,Plan,Source,Appearance} from '../contracts/v1/ipc'
 export const native=!!(window as unknown as {__TAURI_INTERNALS__:unknown}).__TAURI_INTERNALS__
 export async function call<C extends Command>(c:C, data:Commands[C]['input']):Promise<Commands[C]['output']>{
- if(!native)throw new Error('请通过 FileMind 桌面应用打开本地文件夹')
+ if(!native)throw new Error('请通过 Arbora 桌面应用打开本地文件夹')
  const requestId=crypto.randomUUID()
  try{
  const r=await invoke<Success<C>>(c,{request:{apiVersion:1,requestId,data}})

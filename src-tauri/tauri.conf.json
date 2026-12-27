@@ -1,9 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName":"FileMind","version":"0.1.0","identifier":"com.filemind.desktop",
+  "productName":"Arbora","version":"0.1.0","identifier":"com.filemind.desktop",
   "build":{"beforeDevCommand":"npm run dev","devUrl":"http://127.0.0.1:1420","beforeBuildCommand":"npm run build","frontendDist":"../dist"},
   "app":{
-    "windows":[{"label":"main","title":"FileMind","width":1280,"height":820,"minWidth":920,"minHeight":620,"center":true,"transparent":true}],
+    "windows":[{"label":"main","title":"Arbora","width":1280,"height":820,"minWidth":920,"minHeight":620,"center":true,"transparent":true}],
     "security":{"csp":"default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'"}
   },
   "bundle":{"active":true,"targets":["nsis"],"icon":["icons/icon.ico"],"windows":{"webviewInstallMode":{"type":"offlineInstaller"}}}

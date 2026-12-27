@@ -21,6 +21,7 @@
   const result = { origin: location.origin, runs }
   try {
     if (location.hostname !== 'tauri.localhost') throw Error(location.href)
+    await until(() => query('.brand-mark')?.naturalWidth > 0, 'Arbora icon')
     let draws = 0
     const draw = CanvasRenderingContext2D.prototype.fillText
     CanvasRenderingContext2D.prototype.fillText = function(...args) {

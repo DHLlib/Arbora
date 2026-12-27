@@ -55,7 +55,7 @@ async function save(): Promise<boolean> {
   if (!dirty.value) return true
   const current = info.value
   if (!editable.value || !current || count.value > 4096) return false
-  if (current.needsUpgrade && value.value.trim() && !window.confirm('首次保存目录描述会将当前项目的 .filemind 升级为第 2 版。旧版 FileMind 将无法打开这个项目。是否升级并保存？')) return false
+  if (current.needsUpgrade && value.value.trim() && !window.confirm('首次保存目录描述会将当前项目的 .filemind 升级为第 2 版。仅支持第 1 版索引的旧客户端将无法打开这个项目。是否升级并保存？')) return false
   if (current.previousDescription && !window.confirm('旧描述对应的目录身份已变化。确认将当前文字保存给此目录并替换旧描述吗？')) return false
   const request = ++sequence
   saving.value = true

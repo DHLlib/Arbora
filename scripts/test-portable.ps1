@@ -3,18 +3,18 @@ param([string]$ArchivePath)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $ArchivePath) {
-  $ArchivePath = Join-Path $root 'release/FileMind-Windows-x64.zip'
+  $ArchivePath = Join-Path $root 'release/Arbora-Windows-x64.zip'
 }
 $ArchivePath = (Resolve-Path -LiteralPath $ArchivePath).Path
 $base = Join-Path $root '.tools/tmp'
 New-Item -ItemType Directory -Force -Path $base | Out-Null
 $base = (Resolve-Path -LiteralPath $base).Path
-$name = 'FileMind portable ' + [guid]::NewGuid().ToString('N')
+$name = 'Arbora portable ' + [guid]::NewGuid().ToString('N')
 $dir = Join-Path $base $name
 New-Item -ItemType Directory -Path $dir | Out-Null
 try {
   Expand-Archive -LiteralPath $ArchivePath -DestinationPath $dir
-  $info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $dir 'FileMind.exe'))
+  $info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $dir 'Arbora.exe'))
   $info.WorkingDirectory = $root
   $info.UseShellExecute = $false
   $info.WindowStyle = 'Hidden'
@@ -32,7 +32,7 @@ try {
           throw "Early exit $($app.ExitCode) $($stderr.Result)"
         }
         $app.Refresh()
-        if ($app.MainWindowTitle -eq 'FileMind' -and $app.Responding -and
+        if ($app.MainWindowTitle -eq 'Arbora' -and $app.Responding -and
             (Test-Path -LiteralPath (Join-Path $dir '.filemind-data/EBWebView')) -and
             (Test-Path -LiteralPath (Join-Path $dir '.filemind-data/sqlite-tmp') -PathType Container)) {
           $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id) AND Name='msedgewebview2.exe'"
@@ -40,7 +40,7 @@ try {
         }
       } while ($timer.Elapsed.TotalSeconds -lt 20)
       if (!$child -or $app.WaitForExit(1500)) { throw "No stable WebView2 window on launch $pass" }
-      Write-Output "Launch $pass OK: FileMind PID $($app.Id), WebView2 PID $($child.ProcessId)"
+      Write-Output "Launch $pass OK: Arbora PID $($app.Id), WebView2 PID $($child.ProcessId)"
       if (!$app.CloseMainWindow() -or !$app.WaitForExit(5000) -or $app.ExitCode -ne 0) {
         throw 'The window did not exit normally'
       }
