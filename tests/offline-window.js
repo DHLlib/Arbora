@@ -660,7 +660,11 @@
     for(const mode of ['vertical','compact','mixed','horizontal','auto']){
       await switchLayout(mode)
       if(!sampleNames.every(n=>visibleLabels.has(n)))throw Error('layout hid a sibling in '+mode)
-      if(mode==='vertical'&&new Set(sampleNames.map(n=>labels.get(n).clientX)).size<2)throw Error('no columns')
+      if(mode==='vertical'){
+        const row=sampleNames.map(n=>labels.get(n))
+        if(new Set(row.map(p=>p.clientX)).size!==row.length||new Set(row.map(p=>p.clientY)).size!==1)
+          throw Error('vertical layout did not place all files and folders side by side')
+      }
     }
     if((await statusRequests()).refresh!==refreshBefore.refresh)throw Error('layout triggered a scan')
     const sorted=[...sampleNames].sort((a,b)=>labels.get(a).clientY-labels.get(b).clientY)

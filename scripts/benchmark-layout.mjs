@@ -6,7 +6,7 @@ import { cpus, release } from 'node:os'
 import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { chooseBranch, layout } from '../src/layout.ts'
+import { chooseBranch, frameX, layout } from '../src/layout.ts'
 
 const { values } = parseArgs({ options: { reference: { type: 'string' }, vue: { type: 'boolean' } } })
 const reference = values.reference && pathToFileURL(values.reference)
@@ -55,8 +55,8 @@ function density(boxes) {
   const right = Math.max(...boxes.map(b => b.x + b.w + 12))
   const top = Math.min(0, ...boxes.map(b => b.y - b.h / 2))
   const bottom = Math.max(0, ...boxes.map(b => b.y + b.h / 2))
-  const down = !!boxes[1].rail, root = boxes[0]
-  const dx = down && root.x > 0 ? Math.max(24, width / 2 - root.x - root.w / 2) : Math.max(32, (width - right) / 2)
+  const down = !!boxes[1].rail
+  const dx = frameX(boxes, width, right, 1)
   const dy = down ? 90 : (height - top - bottom) / 2
   const files = boxes.filter(b => b.node.kind !== 'directory')
   const visible = margin => files.filter(b => b.x + dx >= 0 && b.x + dx + b.w <= width &&
@@ -83,7 +83,7 @@ function decisionProbe(tree, session, boxes) {
   const { mode, decisions } = session
   const { flow, columns, pitch } = decisions.get('root')
   const available = width - 64
-  const budget = flow === 'horizontal' ? available - boxes[0].w - 78 : columns > 1 ? pitch - 36 : available - 32
+  const budget = flow === 'horizontal' ? available - boxes[0].w - 78 : pitch ? pitch - 36 : available - 32
   const inputs = [{ node: tree.root, list: tree.children.root, space: available, depth: 0, inside: false }]
   for (const node of tree.children.root) {
     const list = tree.children[node.nodeId]

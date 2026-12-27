@@ -6,7 +6,7 @@ import TextCard from './TextCard.vue'
 import FileCard from './FileCard.vue'
 import DirectoryCard from './DirectoryCard.vue'
 import LayoutPicker from './LayoutPicker.vue'
-import {layout,placeholderId,type Box,type LayoutMode,type LayoutSession} from './layout'
+import {frameX,layout,placeholderId,verticalLabelPadding,type Box,type LayoutMode,type LayoutSession} from './layout'
 import {extendSelection,inMarquee} from './selection'
 import {kinds} from './nodeKinds'
 import type {NodeView,Source,Draft,IndexMode} from '../contracts/v1/ipc'
@@ -85,6 +85,7 @@ const now=ref(Date.now())
 let expiryTimer=0,cycle=0
 let width=0,height=0,boxes:Box[]=[]
 let boxById=new Map<string,Box>()
+let topRow:Box[]=[]
 const mode=ref<LayoutMode>('auto')
 const decisions:LayoutSession['decisions']=new Map()
 let deferredRefresh=false,fitting=false
@@ -534,6 +535,7 @@ function positionTree(next:Box[],switching:boolean){
  expandedId=id
  boxes=next
  boxById=new Map(boxes.map(b=>[b.node.nodeId,b]))
+ topRow=mode.value==='vertical'?boxes.filter(b=>b.rail==='top'):[]
  if(switching&&(!from||!to)&&!id&&!editing.value)frameTree(true)
  noteBox.value=boxById.get(id)
  // Keep the last known directory on screen if a reload hides its branch.
@@ -559,6 +561,37 @@ function refresh(switching=false){
  }
  paint()
 }
+// Draw each shared horizontal line once, even on rows hundreds of nodes wide.
+// Use live box bounds so links stay attached during card transitions.
+function drawTopRow(c:CanvasRenderingContext2D,parent:Box,row:Box[],color:string,x0:number,x1:number,y0:number,y1:number){
+ const first=row[0],last=row[row.length-1]
+ const left=first.x+first.w/2,right=last.x+last.w/2
+ const start=parent.y+parent.h/2,end=first.y-first.h/2
+ if(start>y1||end<y0||right<x0||left>x1)return
+ const center=parent.x+parent.w/2,half=(start+end)/2
+ c.beginPath()
+ c.moveTo(center,start)
+ if(row.length===1)c.lineTo(left,end)
+ else{
+   c.lineTo(center,half)
+   const r=Math.min(7,(right-left)/2,(end-start)/2)
+   c.moveTo(left,end)
+   c.lineTo(left,half+r)
+   c.quadraticCurveTo(left,half,left+r,half)
+   c.lineTo(right-r,half)
+   c.quadraticCurveTo(right,half,right,half+r)
+   c.lineTo(right,end)
+   for(let i=1;i<row.length-1;i++){
+     const b=row[i],x=b.x+b.w/2
+     if(x<x0||x>x1)continue
+     c.moveTo(x,half)
+     c.lineTo(x,b.y-b.h/2)
+   }
+ }
+ c.lineWidth=1.65
+ c.strokeStyle=color
+ c.stroke()
+}
 function draw(){
  const el=canvas.value;if(!el)return
  const c=el.getContext('2d')!,css=getComputedStyle(el),v=(x:string)=>css.getPropertyValue('--'+x).trim()
@@ -570,12 +603,14 @@ function draw(){
  const {x:tx,y:ty}=view
  c.translate(tx,ty);c.scale(scale.value,scale.value)
  const x0=-tx/scale.value,y0=-ty/scale.value,x1=x0+width/scale.value,y1=y0+height/scale.value
+ if(topRow.length)drawTopRow(c,boxes[0],topRow,brand+'aa',x0,x1,y0,y1)
  for(const b of boxes){
+ if(b.rail==='top')continue
  const a=boxById.get(b.node.parentId??'')
  if(!a)continue
  if(b.rail){
    const previous=b.previous&&boxById.get(b.previous)
-   const x=b.x-16,head=b.rail==='header'
+   const x=b.x-(mode.value==='vertical'?12:16),head=b.rail==='header'
    const top=previous?previous.y:a.y+a.h/2
    const trunk=a.x+a.w/2
    if(top>y1||b.y<y0||Math.min(x,head?trunk:x)>x1||Math.max(b.x,head?trunk:b.x)<x0)continue
@@ -585,7 +620,7 @@ function draw(){
    }else c.moveTo(x,top)
    const radius=Math.min(6,Math.max(0,(b.y-top)/2))
    c.lineTo(x,b.y-radius);c.quadraticCurveTo(x,b.y,x+radius,b.y);c.lineTo(b.x,b.y)
-   c.lineWidth=b.slim?1.1:1.4;c.strokeStyle=(a.color<0?brand:colors[a.color])+(b.slim?'55':'85')
+   c.lineWidth=b.slim?1.1:1.4;c.strokeStyle=(a.color<0?brand:colors[a.color])+(b.slim?'55':mode.value==='vertical'?'aa':'85')
    c.stroke()
    continue
  }
@@ -615,6 +650,11 @@ function draw(){
    rounded(x,y-h/2,w,h,b.rail?9:12,root?brand:panel,active?col:border)
    c.shadowColor='transparent';c.shadowBlur=0;c.shadowOffsetY=0
  }
+ const vertical=mode.value==='vertical'
+ if(vertical){
+   c.save()
+   c.translate(Math.max(0,(w-(b.nameWidth??0)-verticalLabelPadding)/2),0)
+ }
  if(n.kind==='directory'){
  const back=root?'#d4d3fa':'#d19732'
  rounded(x+14,y-10,10,7,2,back)
@@ -626,7 +666,8 @@ function draw(){
  const code=['json','csv','md','pdf'].includes(ext)&&n.name.includes('.')?ext:n.kind
  const symbol=symbols[code]??'≡'
  c.save()
- c.translate(x+15,y-12)
+ c.translate(x+15,y-(vertical?10:12))
+ if(vertical)c.scale(.84,.84)
  c.fillStyle=ink[code]??col
  c.beginPath();c.moveTo(3,0);c.lineTo(13,0);c.lineTo(20,7);c.lineTo(20,21)
  c.arcTo(20,24,17,24,3);c.lineTo(3,24);c.arcTo(0,24,0,21,3)
@@ -652,6 +693,7 @@ function draw(){
    s=prefix.join('')+suffix
  }
  c.fillText(s,x+offset,y+5)
+ if(vertical)c.restore()
  if(n.childCount!==0||active||cards.value.length){
  c.lineWidth=1.3;rounded(x+w-10,y-10,20,20,10,panel,col)
  c.fillStyle=col;c.font='bold 13px Arial';c.textAlign='center'
@@ -673,8 +715,7 @@ function frameTree(initial=false,shrinkOnly=false){
  }
  const down=boxes[1]?.rail!==undefined
  if(!initial)scale.value=Math.min(shrinkOnly?scale.value:1,Math.max(.25,Math.min((width-96)/right,(height-144)/Math.max(1,bottom-top))))
- const root=boxes[0]
- view.x=down&&root.x>0?Math.max(24,width/2-(root.x+root.w/2)*scale.value):Math.max(32,(width-right*scale.value)/2)
+ view.x=frameX(boxes,width,right,scale.value)
  view.y=initial&&down?90:height/2-(top+bottom)*scale.value/2
  paint()
 }
@@ -696,10 +737,11 @@ async function fit(){
 // later page must never drag the user's camera toward the newest items.
 function showBranch(id:string){
  const parent=boxById.get(id)
- if(!parent||!decisions.get(id)?.pitch)return
+ const row=topRow.length&&parent===boxes[0]?topRow:undefined
+ if(!parent||(!row&&!decisions.get(id)?.pitch))return
  const p=screen(parent)
  let left=p.x,right=p.x+parent.w*scale.value+12,bottom=p.y+parent.h*scale.value/2
- for(const b of boxes){
+ for(const b of row??boxes){
    if(b.node.parentId!==id)continue
    const pos=screen(b)
    left=Math.min(left,pos.x-16)
@@ -707,6 +749,11 @@ function showBranch(id:string){
    bottom=Math.max(bottom,pos.y+b.h*scale.value/2)
  }
  const top=p.y-parent.h*scale.value/2
+ if(row&&right-left>width-48){
+   // A long row cannot be revealed in full. Keep the clicked parent in view.
+   left=p.x
+   right=p.x+(parent.w+12)*scale.value
+ }
  view.x+=Math.max(24-left,Math.min(0,width-24-right))
  view.y+=Math.max(62-top,Math.min(0,height-62-bottom))
  paint()

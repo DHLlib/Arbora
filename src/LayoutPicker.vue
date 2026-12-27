@@ -8,7 +8,7 @@ const emit=defineEmits<{choose:[mode:LayoutMode]}>()
 const options=[
   {id:'auto',label:'智能布局',icon:Waypoints,detail:'按目录和画布空间选择'},
   {id:'horizontal',label:'横向布局',icon:Network,detail:'从左到右查看层级'},
-  {id:'vertical',label:'纵向布局',icon:Columns3,detail:'同级目录各占一列，不换行'},
+  {id:'vertical',label:'纵向布局',icon:Columns3,detail:'根节点下并排，第三级起缩进'},
   {id:'compact',label:'紧凑布局',icon:Rows3,detail:'在一屏内浏览更多文件'},
   {id:'mixed',label:'混合布局',icon:GalleryVerticalEnd,detail:'目录分栏，深层分支横向延伸'},
 ] as const
