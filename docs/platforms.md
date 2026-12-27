@@ -1,4 +1,6 @@
-# FileMind 桌面文件系统适配
+# Arbora 桌面文件系统适配
+
+应用商店发行单独跟踪。Windows MSIX、Mac 沙盒试验版和原生 HarmonyOS PC / 2in1 的构建及验收范围见[商店发行准备](store-release.md)。
 
 平台入口位于 [main.rs](../src-tauri/src/main.rs)、[Windows 实现](../src-tauri/src/platform/windows.rs) 和 [Unix 实现](../src-tauri/src/platform/unix.rs)。扫描、变更计划、恢复和 SQLite 表结构共用。下表描述实现路径，Linux 和 macOS 的桌面行为还需要在真机验收。
 
@@ -10,7 +12,7 @@
 | 同卷发布与回滚 | MoveFileW | renameat2 配合 RENAME_NOREPLACE | renamex_np 配合 RENAME_EXCL |
 | 打开和定位 | 系统关联应用、Explorer | 系统关联应用、gdbus 调用 FileManager1.ShowItems | 系统关联应用、open -R |
 | 文件与路径剪贴板 | CF_HDROP、Unicode 文本和序列号 | GTK 文件 URI、GNOME 列表和剪贴板所有权 | AppKit 粘贴板和变更计数 |
-| 文件夹右键入口 | 设置中按需注册当前用户的文件夹及空白处菜单，复用已打开的项目 | 暂未提供 | 暂未提供 |
+| 文件夹右键入口 | 安装版自动注册，便携版手动开启。文件夹及空白处均可使用，复用已打开的项目 | 暂未提供 | 暂未提供 |
 | 回收 | IFileOperation 与回收确认 | gio trash | 通过系统 osascript 调用 NSFileManager 的废纸篓接口 |
 | 双击间隔 | GetDoubleClickTime | GTK 设置，读取失败用 400 毫秒 | AppKit NSEvent，读取失败用 500 毫秒 |
 

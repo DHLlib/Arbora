@@ -9,12 +9,23 @@ pub fn set(enabled: bool) -> R<V> {
     run(Some(enabled))
 }
 
-#[cfg(not(windows))]
+// A packaged Explorer integration belongs to the MSIX manifest. Never
+// register a path into WindowsApps or remove a standalone installation's verb.
+#[cfg(any(not(windows), feature = "store-msix"))]
 fn run(_: Option<bool>) -> R<V> {
     Ok(json!({"supported": false, "enabled": false, "needsRepair": false}))
 }
 
-#[cfg(windows)]
+#[cfg(all(test, feature = "store-msix"))]
+#[test]
+fn store_build_disables_both_registry_actions() {
+    let unsupported = json!({"supported": false, "enabled": false, "needsRepair": false});
+    assert_eq!(status().unwrap(), unsupported);
+    assert_eq!(set(true).unwrap(), unsupported);
+    assert_eq!(set(false).unwrap(), unsupported);
+}
+
+#[cfg(all(windows, not(feature = "store-msix")))]
 fn run(change: Option<bool>) -> R<V> {
     // Removing a stale registration must not depend on the new executable path.
     let exe = if change == Some(false) {
@@ -28,7 +39,7 @@ fn run(change: Option<bool>) -> R<V> {
     Ok(json!({"supported": true, "enabled": enabled, "needsRepair": repair}))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(all(windows, not(feature = "store-msix")), test))]
 mod menu {
     use crate::disk::{err, R};
 
@@ -352,7 +363,7 @@ mod menu {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "store-msix")))]
 mod registry {
     use super::menu::{Entry, Registry, LABEL, OWNER};
     use crate::disk::{err, Fault, R};

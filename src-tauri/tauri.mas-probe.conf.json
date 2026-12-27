@@ -1,0 +1,10 @@
+{
+  "identifier": "com.filemind.desktop.sandboxprobe",
+  "bundle": {
+    "targets": ["app"],
+    "macOS": {
+      "signingIdentity": "-",
+      "entitlements": "./mas/SandboxProbe.plist"
+    }
+  }
+}

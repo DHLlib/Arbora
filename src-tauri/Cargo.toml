@@ -39,3 +39,4 @@ rusqlite = { version = "0.37", features = ["backup"] }
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 portable = ["custom-protocol"]
+store-msix = ["custom-protocol"]
