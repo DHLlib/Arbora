@@ -5,7 +5,8 @@ import {useMind} from './store'
 import TextCard from './TextCard.vue'
 import FileCard from './FileCard.vue'
 import DirectoryCard from './DirectoryCard.vue'
-import {layout,placeholderId,type Box} from './layout'
+import LayoutPicker from './LayoutPicker.vue'
+import {layout,placeholderId,type Box,type LayoutMode,type LayoutSession} from './layout'
 import {extendSelection,inMarquee} from './selection'
 import {kinds} from './nodeKinds'
 import type {NodeView,Source,Draft,IndexMode} from '../contracts/v1/ipc'
@@ -84,8 +85,11 @@ const now=ref(Date.now())
 let expiryTimer=0,cycle=0
 let width=0,height=0,boxes:Box[]=[]
 let boxById=new Map<string,Box>()
-let start:(Point & {pointer:number; origin:Point; box?:Box; handle?:boolean; card?:Card; heading?:boolean
- pan:boolean; additive:boolean; range:boolean; marquee:boolean})|undefined
+const mode=ref<LayoutMode>('auto')
+const decisions:LayoutSession['decisions']=new Map()
+let deferredRefresh=false,fitting=false
+let start:(Point & {pointer:number; origin:Point; box?:Box; handle?:boolean; card?:Card; heading?:boolean; rightPress?:PointerEvent
+ pan:boolean; rightTarget?:Box; additive:boolean; range:boolean; marquee:boolean})|undefined
 const space=ref(false),band=shallowRef<{x:number;y:number;w:number;h:number;ids:Set<string>}>()
 const cut=computed(()=>new Set(store.cutIds))
 function spaceUp(e?:KeyboardEvent){if(!e||e.code==='Space')space.value=false}
@@ -481,24 +485,38 @@ function render(now:number){
  }
  draw()
 }
-function positionTree(next:Box[]){
+function visibleBox(b:Box){
+ const p=screen(b)
+ return p.x+b.w*scale.value>=0&&p.x<=width&&p.y>=0&&p.y<=height
+}
+function viewAnchor(){
+ const focus=boxById.get(store.selectedId)
+ if(focus&&visibleBox(focus))return focus.node.nodeId
+ let best='',distance=Infinity
+ for(const b of boxes){
+   if(!visibleBox(b))continue
+   const p=screen(b)
+   const rank=(store.selectedIds.has(b.node.nodeId)?0:width+height)+Math.abs(p.x-width/2)+Math.abs(p.y-height/2)
+   if(rank<distance){best=b.node.nodeId;distance=rank}
+ }
+ return best
+}
+function positionTree(next:Box[],switching:boolean){
  const id=note.value?.node?.nodeId??''
- const anchor=id||expandedId
+ const cardChanged=id!==expandedId
+ const anchor=id||expandedId||(editing.value?placeholderId:viewAnchor())
  const from=boxById.get(anchor),to=anchor&&next.find(b=>b.node.nodeId===anchor)
- const changed=id!==expandedId && from && to
+ const changed=cardChanged && from && to
  // Keep the clicked point in place. Near an edge move the whole map just
  // enough to reveal the editor, never its DOM independently of the branches.
  let dx=0,dy=0
- if(changed){
+ if(changed||id&&motion&&from&&to){
    const p=screen(from),dest=screen(to)
    dx=(id?Math.max(16,Math.min(width-noteWidth()-16,p.x)):p.x)-dest.x
    dy=(id?Math.max(62+noteHeight/2,Math.min(height-62-noteHeight/2,p.y)):p.y)-dest.y
- }
- // A scan can refresh the tree mid-transition. Finish the pending camera
- // adjustment so the expanded editor stays in the visible area.
- if(!changed&&motion){
-   dx=motion.dx*(1-motion.progress)
-   dy=motion.dy*(1-motion.progress)
+ }else if(from&&to&&!fitting){
+   dx=(from.x-to.x)*scale.value
+   dy=(from.y-to.y)*scale.value
  }
  motion=undefined
  if(changed&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
@@ -516,20 +534,24 @@ function positionTree(next:Box[]){
  expandedId=id
  boxes=next
  boxById=new Map(boxes.map(b=>[b.node.nodeId,b]))
+ if(switching&&(!from||!to)&&!id&&!editing.value)frameTree(true)
  noteBox.value=boxById.get(id)
  // Keep the last known directory on screen if a reload hides its branch.
  if(note.value?.node?.kind==='directory'&&noteBox.value?.node.kind==='directory'){
    note.value.node=noteBox.value.node
  }
 }
-function refresh(){
+function refresh(switching=false){
+ if(start){deferredRefresh=true;return}
  const ctx=canvas.value?.getContext('2d')
  if(!store.project||!ctx)return
  ctx.font=canvasFont
  const nodeId=note.value?.node?.nodeId
  positionTree(layout(store.project.root,store.children,s=>ctx.measureText(s).width,
-   editing.value?{parentId:draftParent.value,height:(draftKind.value==='text'?noteHeight:draftKind.value==='url'?100:60)/scale.value}:undefined,
-   nodeId?{nodeId,width:noteWidth()/scale.value,height:noteHeight/scale.value}:undefined))
+   editing.value?{parentId:draftParent.value,width:(draftKind.value==='text'?368:editorWidth)/scale.value,
+     height:(draftKind.value==='text'?noteHeight:draftKind.value==='url'?100:60)/scale.value}:undefined,
+   nodeId?{nodeId,width:noteWidth()/scale.value,height:noteHeight/scale.value}:undefined,
+   {mode:mode.value,width,height,decisions}),switching)
  draftBox.value=editing.value?boxes.find(b=>b.node.nodeId===placeholderId):undefined
  if(editing.value&&!draftBox.value&&!busy.value){
    discard()
@@ -540,6 +562,9 @@ function refresh(){
 function draw(){
  const el=canvas.value;if(!el)return
  const c=el.getContext('2d')!,css=getComputedStyle(el),v=(x:string)=>css.getPropertyValue('--'+x).trim()
+ const brand=v('brand'),panel=v('panel'),border=v('line'),textColor=v('ink')
+ const selectedNodes=band.value?.ids??store.selectedIds
+ const cutNodes=cut.value,hovered=hover.value,linkTarget=line.value?.target
  const ratio=devicePixelRatio
  c.setTransform(ratio,0,0,ratio,0,0);c.clearRect(0,0,width,height)
  const {x:tx,y:ty}=view
@@ -547,7 +572,24 @@ function draw(){
  const x0=-tx/scale.value,y0=-ty/scale.value,x1=x0+width/scale.value,y1=y0+height/scale.value
  for(const b of boxes){
  const a=boxById.get(b.node.parentId??'')
- if(!a||a.x+a.w>x1||b.x<x0||Math.min(a.y,b.y)>y1||Math.max(a.y,b.y)<y0)continue
+ if(!a)continue
+ if(b.rail){
+   const previous=b.previous&&boxById.get(b.previous)
+   const x=b.x-16,head=b.rail==='header'
+   const top=previous?previous.y:a.y+a.h/2
+   const trunk=a.x+a.w/2
+   if(top>y1||b.y<y0||Math.min(x,head?trunk:x)>x1||Math.max(b.x,head?trunk:b.x)<x0)continue
+   c.beginPath()
+   if(head){
+     c.moveTo(trunk,top);c.lineTo(trunk,top+13);c.lineTo(x,top+13)
+   }else c.moveTo(x,top)
+   const radius=Math.min(6,Math.max(0,(b.y-top)/2))
+   c.lineTo(x,b.y-radius);c.quadraticCurveTo(x,b.y,x+radius,b.y);c.lineTo(b.x,b.y)
+   c.lineWidth=b.slim?1.1:1.4;c.strokeStyle=(a.color<0?brand:colors[a.color])+(b.slim?'55':'85')
+   c.stroke()
+   continue
+ }
+ if(a.x+a.w>x1||b.x<x0||Math.min(a.y,b.y)>y1||Math.max(a.y,b.y)<y0)continue
  const x=a.x+a.w
  c.beginPath();c.moveTo(x,a.y);c.bezierCurveTo(x+43,a.y,b.x-45,b.y,b.x,b.y)
  c.lineWidth=1.65;c.strokeStyle=colors[b.color]+'a6';c.stroke()
@@ -560,14 +602,19 @@ function draw(){
  const {x,y,w,h,node:n}=b
  if(n.nodeId===placeholderId||n.nodeId===expandedId)continue
  if(x>x1||x+w+35<x0||y+h/2+10<y0||y-h/2-10>y1)continue
- const root=!n.parentId,selected=(band.value?.ids??store.selectedIds).has(n.nodeId),hot=hover.value===n.nodeId
- c.globalAlpha=cut.value.has(n.nodeId) ? .48 : 1
- const col=root?v('brand'):colors[b.color],active=selected||hot||line.value?.target===n.nodeId
+ const root=!n.parentId,selected=selectedNodes.has(n.nodeId),hot=hovered===n.nodeId
+ c.globalAlpha=cutNodes.has(n.nodeId) ? .48 : 1
+ const col=root?brand:colors[b.color],active=selected||hot||linkTarget===n.nodeId
  c.lineWidth=selected?1.75:hot?1.4:1
- if(active)rounded(x-4,y-h/2-4,w+8,h+8,16,col+'20')
- c.shadowColor='#16244710';c.shadowBlur=7;c.shadowOffsetY=3
- rounded(x,y-h/2,w,h,12,root?v('brand'):v('panel'),active?col:v('line'))
- c.shadowColor='transparent';c.shadowBlur=0;c.shadowOffsetY=0
+ if(b.slim){
+   if(active)rounded(x,y-h/2,w,h,6,col+'18',selected?col:undefined)
+   c.save();c.translate(x+7,y);c.scale(.74,.74);c.translate(-x-14,-y)
+ }else{
+   if(active)rounded(x-3,y-h/2-3,w+6,h+6,14,col+'20')
+   c.shadowColor='#16244710';c.shadowBlur=7;c.shadowOffsetY=3
+   rounded(x,y-h/2,w,h,b.rail?9:12,root?brand:panel,active?col:border)
+   c.shadowColor='transparent';c.shadowBlur=0;c.shadowOffsetY=0
+ }
  if(n.kind==='directory'){
  const back=root?'#d4d3fa':'#d19732'
  rounded(x+14,y-10,10,7,2,back)
@@ -589,22 +636,24 @@ function draw(){
  c.fillStyle='white';c.textAlign='center';c.fillText(symbol,10,19,18)
  c.restore()
  }
+ if(b.slim)c.restore()
  c.font=canvasFont
- c.fillStyle=n.state==='conflict'||n.state==='inaccessible'?'#e16954':root?'#fff':v('ink')
+ c.fillStyle=n.state==='conflict'||n.state==='inaccessible'?'#e16954':root?'#fff':textColor
  let s=n.name
- if(c.measureText(s).width>w-57){
+ const offset=b.slim?32:46,available=w-offset-11
+ if((b.nameWidth??c.measureText(s).width)>available){
    const dot=s.lastIndexOf('.')
    const ext=n.kind!=='directory'&&dot>0?s.slice(dot):''
    // Leave room for the beginning of the name even with an unusually long suffix.
-   const keepExt=ext&&c.measureText('…'+ext).width<=(w-57)/2
+   const keepExt=ext&&c.measureText('…'+ext).width<=available/2
    const suffix=keepExt?'…'+ext:'…'
    const prefix=Array.from(keepExt?s.slice(0,dot):s).slice(0,30)
-   while(prefix.length&&c.measureText(prefix.join('')+suffix).width>w-57)prefix.pop()
+   while(prefix.length&&c.measureText(prefix.join('')+suffix).width>available)prefix.pop()
    s=prefix.join('')+suffix
  }
- c.fillText(s,x+46,y+5)
+ c.fillText(s,x+offset,y+5)
  if(n.childCount!==0||active||cards.value.length){
- c.lineWidth=1.3;rounded(x+w-10,y-10,20,20,10,v('panel'),col)
+ c.lineWidth=1.3;rounded(x+w-10,y-10,20,20,10,panel,col)
  c.fillStyle=col;c.font='bold 13px Arial';c.textAlign='center'
  c.fillText(n.childCount===0?'+':n.collapsed||n.childCount===null?'›':'−',x+w,y+4);c.textAlign='left'
  }
@@ -615,11 +664,68 @@ function zoom(delta:number,x=width/2,y=height/2){
  const a=scale.value,b=Math.min(2.4,Math.max(.25,a*delta))
  view.x=x-(x-view.x)*b/a;view.y=y-(y-view.y)*b/a;scale.value=b;paint()
 }
-function fit(){
- const right=Math.max(...boxes.map(b=>b.x+b.w+12),1)
- const maxH=boxes.reduce((m,b)=>Math.max(m,Math.abs(b.y)*2+60),1)
- scale.value=Math.min(1,Math.max(.25,Math.min((width-128)/right,(height-150)/maxH)))
- view.x=Math.max(56,(width-right*scale.value)/2);view.y=height/2;paint()
+function frameTree(initial=false,shrinkOnly=false){
+ let right=1,top=0,bottom=0
+ for(const b of boxes){
+   right=Math.max(right,b.x+b.w+12)
+   top=Math.min(top,b.y-b.h/2)
+   bottom=Math.max(bottom,b.y+b.h/2)
+ }
+ const down=boxes[1]?.rail!==undefined
+ if(!initial)scale.value=Math.min(shrinkOnly?scale.value:1,Math.max(.25,Math.min((width-96)/right,(height-144)/Math.max(1,bottom-top))))
+ const root=boxes[0]
+ view.x=down&&root.x>0?Math.max(24,width/2-(root.x+root.w/2)*scale.value):Math.max(32,(width-right*scale.value)/2)
+ view.y=initial&&down?90:height/2-(top+bottom)*scale.value/2
+ paint()
+}
+async function fit(){
+ if(start||fitting)return
+ fitting=true
+ try{
+   // Editors use fixed screen dimensions. Recheck the new world bounds
+   // after a zoom, only when the user explicitly requests a fit.
+   for(let i=0;i<5;i++){
+     const before=scale.value
+     frameTree(false,i>0)
+     if(before===scale.value||(!editing.value&&!note.value?.node))break
+     await nextTick()
+   }
+ }finally{fitting=false}
+}
+// Only explicit navigation can bring a new branch into view. A scan or a
+// later page must never drag the user's camera toward the newest items.
+function showBranch(id:string){
+ const parent=boxById.get(id)
+ if(!parent||!decisions.get(id)?.pitch)return
+ const p=screen(parent)
+ let left=p.x,right=p.x+parent.w*scale.value+12,bottom=p.y+parent.h*scale.value/2
+ for(const b of boxes){
+   if(b.node.parentId!==id)continue
+   const pos=screen(b)
+   left=Math.min(left,pos.x-16)
+   right=Math.max(right,pos.x+(b.w+12)*scale.value)
+   bottom=Math.max(bottom,pos.y+b.h*scale.value/2)
+ }
+ const top=p.y-parent.h*scale.value/2
+ view.x+=Math.max(24-left,Math.min(0,width-24-right))
+ view.y+=Math.max(62-top,Math.min(0,height-62-bottom))
+ paint()
+}
+async function toggleBranch(node:NodeView){
+ const result=await store.toggle(node)
+ if(!result.collapsed&&store.selectedId===node.nodeId&&!start)showBranch(node.nodeId)
+}
+function chooseLayout(next:LayoutMode){
+ if(start||busy.value)return
+ cancelClick()
+ mode.value=next
+ decisions.clear()
+ refresh(true)
+ if(!editing.value&&!note.value){
+   const allSelected=store.selectedIds.size===boxes.length-1
+   if(!store.selectedId||store.selectedId===store.project?.root.nodeId||allSelected)frameTree(true)
+   else if(boxById.get(store.selectedId)?.node.collapsed===false)showBranch(store.selectedId)
+ }
 }
 async function focus(id:string){
  const current=note.value
@@ -634,6 +740,7 @@ async function focus(id:string){
  if(b){
    if(motion)motion.dx=motion.dy=0
    const dest=motion?.changes.find(c=>c.box===b)?.to??b
+   if(!dest.node.parentId&&boxes[1]?.rail){frameTree(true);return}
    view.x=width/2-(dest.x+dest.w/2)*scale.value;view.y=height/2-dest.y*scale.value;paint()
  }
 }
@@ -649,8 +756,18 @@ function cancelClick(){
  window.clearTimeout(pendingClick?.timer)
  pendingClick=undefined
 }
-function cancelOutsideCanvas(e:PointerEvent){
+// WebViews can dispatch contextmenu on press or after release. A canvas
+// right press owns that event even if the pointer ends over an editor.
+let guardRightMenu=false
+function pointerStarted(e:PointerEvent){
+ guardRightMenu=false
  if(e.target!==canvas.value)cancelClick()
+}
+function guardContext(e:MouseEvent){
+ if(!guardRightMenu||e.button!==2)return
+ guardRightMenu=false
+ e.preventDefault()
+ e.stopPropagation()
 }
 async function activateBody(id:string,double:boolean){
  const node=boxById.get(id)?.node
@@ -661,7 +778,7 @@ async function activateBody(id:string,double:boolean){
  store.selectedId=id
  if(double)openNote(box)
  else if(box.node.childCount!==0&&box.node.indexMode!=='entryOnly'){
-   await store.guard(()=>store.toggle(box.node))
+   await store.guard(()=>toggleBranch(box.node))
  }
 }
 function doubleClick(e:MouseEvent){
@@ -674,19 +791,20 @@ function local(e:MouseEvent){
  const rect=canvas.value!.getBoundingClientRect()
  return {x:e.clientX-rect.left,y:e.clientY-rect.top}
 }
-async function context(e:MouseEvent){
+async function context(e:MouseEvent,pressed?:Box|null){
  cancelClick()
  cancel()
  if(editing.value||busy.value)return
- const {x,y}=local(e),box=hit(x,y)
+ const {x,y}=local(e),box=pressed===undefined?hit(x,y):pressed??undefined
  if(note.value&&!(await saveAndCloseCard()))return
  const node=box&&findNode(box.node.nodeId)
  if(!box||node)emit('menu',node,e.clientX,e.clientY)
 }
 function down(e:PointerEvent,card?:Card,part?:'port'|'heading'){
- if((e.button!==0&&e.button!==1)||start||busy.value)return
+ const rightPress=e.button===2&&e.target===canvas.value?e:undefined
+ if((e.button!==0&&e.button!==1&&!rightPress)||start||busy.value)return
  cancelClick()
- const pan=!card&&!part&&(space.value||e.button===1)
+ const pan=!card&&!part&&(space.value||e.button===1||!!rightPress)
  if(pan)e.preventDefault()
  const p=local(e),box=card||pan?undefined:part?noteBox.value:hit(p.x,p.y)
  if(part&&!box)return
@@ -698,7 +816,9 @@ function down(e:PointerEvent,card?:Card,part?:'port'|'heading'){
  const additive=e.ctrlKey||e.metaKey,range=e.shiftKey
  const marquee=!box&&!pan&&!card&&!note.value&&!editing.value&&e.pointerType!=='touch'
  if(box&&!note.value&&!additive&&!range&&(handle||!store.selectedIds.has(box.node.nodeId)))store.selectedId=box.node.nodeId
- start={...p,pointer:e.pointerId,origin:{x:card?.x??view.x,y:card?.y??view.y},box,handle,card,heading:part==='heading',pan,additive,range,marquee}
+ guardRightMenu=!!rightPress
+ start={...p,pointer:e.pointerId,origin:{x:card?.x??view.x,y:card?.y??view.y},box,handle,card,heading:part==='heading',
+   pan,rightPress,rightTarget:rightPress?hit(p.x,p.y):undefined,additive,range,marquee}
  if(canvas.value?.hasPointerCapture(e.pointerId)===false && e.isTrusted)canvas.value.setPointerCapture(e.pointerId)
 }
 function cardAt({x,y}:Point){
@@ -773,6 +893,11 @@ function cancel(){
  if(start?.card&&isTextDraft(start.card)&&dragging.value)flushDrafts()
  start=undefined;dragging.value=false;line.value=undefined
  if(pointer!==undefined&&canvas.value?.hasPointerCapture(pointer))canvas.value.releasePointerCapture(pointer)
+ if(deferredRefresh){
+   deferredRefresh=false
+   // Finish hit testing against the same geometry used at pointerdown.
+   void nextTick(()=>refresh())
+ }
 }
 async function usePort(node:NodeView){
  if(busy.value)return
@@ -787,16 +912,17 @@ async function usePort(node:NodeView){
  if(!current)return
  store.selectedId=current.nodeId
  if(current.childCount===0)await beginCreate(current)
- else await store.guard(()=>store.toggle(current))
+ else await store.guard(()=>toggleBranch(current))
 }
 async function up(e:PointerEvent){
  if(!start||start.pointer!==e.pointerId)return
  move(e)
- const {box,handle,card,heading,pan,range,additive}=start,drag=dragging.value,p=local(e)
+ const {box,handle,card,heading,pan,rightPress,rightTarget,range,additive}=start,drag=dragging.value,p=local(e)
  const group=band.value
  cancel()
+ if(rightPress&&!drag)return context(rightPress,rightTarget??null)
  if(pan)return
- if(group){store.selectMany([...group.ids]);return}
+ if(group){store.selectMany([...group.ids].filter(id=>store.nodes.has(id)));return}
  if(note.value?.parent){
    if(!drag&&!box)closeNote()
    return
@@ -886,19 +1012,29 @@ function wheel(e:WheelEvent){
  zoom(Math.exp(-e.deltaY*.0014),p.x,p.y)
 }
 function resize(){
- if(!canvas.value)return
- width=canvas.value.clientWidth;height=canvas.value.clientHeight
+ const el=canvas.value
+ if(!el)return
+ const w=el.clientWidth,h=el.clientHeight
+ const px=Math.floor(w*devicePixelRatio),py=Math.floor(h*devicePixelRatio)
+ // Assigning the same bitmap dimensions also clears an already drawn canvas.
+ if(w===width&&h===height&&px===el.width&&py===el.height)return
+ width=w;height=h
  viewport.width=width;viewport.height=height
- canvas.value.width=width*devicePixelRatio;canvas.value.height=height*devicePixelRatio;paint()
+ el.width=px;el.height=py;paint()
 }
 const observer=new ResizeObserver(resize)
 watch(()=>[store.children,store.project?.root,draftParent.value,draftKind.value,note.value?.node?.nodeId,
-  editing.value||note.value?.node?scale.value:null,note.value?.node?viewport.width:null],refresh,{deep:true})
+  editing.value||note.value?.node?scale.value:null,note.value?.node?viewport.width:null],()=>refresh(),{deep:true})
 watch(()=>[hover.value,store.selectedIds,store.cutIds,store.appearance,cards.value.length,line.value?.target],()=>nextTick(paint),{deep:true})
 onMounted(()=>{
- observer.observe(canvas.value!);resize();refresh();fit()
+ resize();refresh();frameTree(true)
+ // The first page is ready. Paint once in this mount instead of waiting
+ // behind subsequent background scan notifications in another frame.
+ cancelAnimationFrame(frame);render(performance.now())
+ observer.observe(canvas.value!)
  window.addEventListener('pagehide',flushDrafts)
- window.addEventListener('pointerdown',cancelOutsideCanvas,true)
+ window.addEventListener('pointerdown',pointerStarted,true)
+ window.addEventListener('contextmenu',guardContext,true)
  window.addEventListener('keyup',spaceUp)
  window.addEventListener('keydown',cancelDrag,true)
  window.addEventListener('keydown',escape);window.addEventListener('blur',resetGesture)
@@ -906,7 +1042,8 @@ onMounted(()=>{
 onUnmounted(()=>{
  cancelClick();flushDrafts()
  window.removeEventListener('pagehide',flushDrafts)
- window.removeEventListener('pointerdown',cancelOutsideCanvas,true)
+ window.removeEventListener('pointerdown',pointerStarted,true)
+ window.removeEventListener('contextmenu',guardContext,true)
  window.removeEventListener('keyup',spaceUp)
  observer.disconnect();cancelAnimationFrame(frame);clearTimeout(expiryTimer)
  window.removeEventListener('keydown',cancelDrag,true)
@@ -976,6 +1113,7 @@ defineExpose({fit,focus,stage,stageDraft,removeSource:removeCard,beginCreate,edi
   <button :disabled="card.id===connecting||creatingCards.has(card.id)" title="移出暂存" aria-label="移出暂存" @pointerdown.stop @click="dismissCard(card)"><X/></button>
 </div>
 <button v-if="cards.length" class="pending-count float" title="定位暂存项" @click="locateCard"><LocateFixed/>暂存 {{ cards.length }}</button>
+<LayoutPicker :mode="mode" @choose="chooseLayout"/>
 <div class="zoom float"><button title="缩小" @click="zoom(1/1.2)"><Minus/></button><span>{{Math.round(scale*100)}}%</span><button title="放大" @click="zoom(1.2)"><Plus/></button><i/><button title="适合画布" @click="fit"><Scan/></button></div>
 <button v-if="store.selected && store.more[store.selected.nodeId]" class="next float" @click="store.guard(()=>store.page(store.selected!.nodeId,true))">加载更多子节点 <ChevronRight/></button>
 </template>

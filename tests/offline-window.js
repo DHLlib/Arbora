@@ -126,6 +126,15 @@
         return before && after && before.clientX === after.clientX && before.clientY === after.clientY
       }, 'stable visible node '+name)
     }
+    const switchLayout = async mode => {
+      query('.layout-toggle').click()
+      await until(()=>query('.layout-options'), 'open layout picker')
+      const button=query('.layout-options [data-layout="'+mode+'"]')
+      const name=button.querySelector('span').firstChild.textContent
+      button.click()
+      await until(()=>!query('.layout-options') && query('.layout-toggle').textContent.includes(name),'switch to '+mode)
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+    }
     const clickDelay = window.fileMindDoubleClickMs + 60
     if(!Number.isFinite(clickDelay)) throw Error('missing system double click interval')
     doubleClick('canvas-test')
@@ -135,8 +144,11 @@
     if(await invoke('test_open_count')!==0)throw Error('directory double click opened a system program')
     query('.directory-close').click()
     await until(()=>!query('.directory-card') && visibleLabels.has('canvas-test'),'close root inline')
+    // The closing animation can temporarily move the child out of view.
+    // Require the root's collapsed glyph before sending a second click.
+    await waitForNodeLayout('parent.txt')
     singleClick('canvas-test')
-    await until(() => visibleLabels.has('canvas-test') && !visibleLabels.has('parent.txt'), 'single click collapses root directory')
+    await until(() => visibleLabels.has('canvas-test') && visibleLabels.has('›') && !visibleLabels.has('parent.txt'), 'single click collapses root directory')
     singleClick('canvas-test')
     await until(() => visibleLabels.has('canvas-test') && visibleLabels.has('parent.txt'), 'single click expands root directory')
     result.directoryBody=true
@@ -247,6 +259,7 @@
     blank()
     blank()
     await until(() => !query('.modal') && !query('.draft-node') && labels.has('右键新建.xlsx'), 'inline Excel under file')
+    await waitForNodeLayout('parent.txt')
     singleClick('parent.txt')
     await until(() => !visibleLabels.has('右键新建.xlsx') && visibleLabels.has('parent.txt'), 'single click collapses file branch')
     singleClick('parent.txt')
@@ -257,6 +270,16 @@
     if(await invoke('test_open_count')!==0)throw Error('text double click opened a system program')
     await until(() => query('.text-card')?.getBoundingClientRect().height>=247.9, 'parent card expanded')
     type('.text-card textarea','父节点正文')
+    query('.layout-toggle').click()
+    await until(()=>query('.layout-options [aria-checked=true]')===document.activeElement,'layout menu focus')
+    const menuKey=new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true})
+    document.activeElement.dispatchEvent(menuKey)
+    if(menuKey.defaultPrevented)throw Error('layout menu shortcut reached the text editor')
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))
+    await until(()=>!query('.layout-options')&&query('.text-card'),'escape dismissed layout menu only')
+    await switchLayout('vertical')
+    if(query('.text-card textarea')?.value!=='父节点正文')throw Error('layout lost dirty draft')
+    await switchLayout('auto')
     query('.card-port').click()
     await until(() => !visibleLabels.has('右键新建.xlsx') && query('.card-port:not(:disabled)'), 'collapse inside file card')
     query('.card-port').click()
@@ -485,9 +508,17 @@
         query('.workspace[aria-busy=false]') && !query('.job-card')
     }, 'watch-case indexed')
     await until(() => visibleLabels.has('watch-case') && visiblePorts.has('已索引目录'), 'indexed directory port')
+    await invoke('test_finish_branch_scan')
+    singleClick('已索引目录')
+    await until(() => ['外部在线删.txt','外部离线删.txt','外部保留.txt'].every(t => visibleLabels.has(t)),
+      'first body click expands a directory scanned since first paint')
+    singleClick('已索引目录')
+    await until(() => !visibleLabels.has('外部保留.txt') && visiblePorts.has('已索引目录'), 'collapse after first click')
+    await invoke('test_finish_branch_scan')
     pointer('pointerdown',visiblePorts.get('已索引目录'))
     pointer('pointerup',visiblePorts.get('已索引目录'))
     await until(() => ['外部在线删.txt','外部离线删.txt','外部保留.txt'].every(t => visibleLabels.has(t)), 'baseline external files on canvas')
+    if (query('.toast')?.textContent.includes('该节点已更新')) throw Error('stale branch required manual refresh')
     singleClick('已索引目录')
     await until(() => ['外部在线删.txt','外部离线删.txt','外部保留.txt'].every(t => !visibleLabels.has(t)),
       'single click collapses ordinary directory')
@@ -623,11 +654,24 @@
       pointer('pointerup',b)
     }
     const sizeIs = count=>query('.selection-strip b')?.textContent==='已选 '+count+' 项'
+    if(!query('.layout-toggle').textContent.includes('智能布局'))throw Error('layout leaked between projects')
+    const refreshBefore=await statusRequests()
+    for(const mode of ['vertical','compact','mixed','horizontal','auto']){
+      await switchLayout(mode)
+      if(!sampleNames.every(n=>visibleLabels.has(n)))throw Error('layout hid a sibling in '+mode)
+      if(mode==='vertical'&&new Set(sampleNames.map(n=>labels.get(n).clientX)).size<2)throw Error('no columns')
+    }
+    if((await statusRequests()).refresh!==refreshBefore.refresh)throw Error('layout triggered a scan')
     const sorted=[...sampleNames].sort((a,b)=>labels.get(a).clientY-labels.get(b).clientY)
     const topPoint=labels.get(sorted[0]),bottomPoint=labels.get(sorted.at(-1))
     dragBetween({clientX:topPoint.clientX-72,clientY:topPoint.clientY-30},
       {clientX:bottomPoint.clientX+40,clientY:bottomPoint.clientY+30})
     await until(()=>sizeIs(4),'box selection')
+    await switchLayout('compact')
+    if(!sizeIs(4))throw Error('switch cleared selection')
+    await switchLayout('auto')
+    if(!sizeIs(4))throw Error('automatic layout cleared selection')
+    result.smartLayout=true
     modified('分组甲.txt',{ctrlKey:true})
     await until(()=>sizeIs(3),'toggle an item')
     hotkey('Escape')
@@ -641,6 +685,59 @@
       await until(()=>sizeIs(2),'select two siblings')
     }
     await selectPair()
+    // A secondary click can generate contextmenu before or after pointerup,
+    // depending on the WebView. Dragging must never alter the group.
+    const rightEvent=(type,pos)=>pointer(type,{...pos,button:type==='pointermove'?-1:2,
+      buttons:type==='pointerup'?0:2,pointerType:'mouse'})
+    const nativeMenu=pos=>query('canvas').dispatchEvent(new MouseEvent('contextmenu',
+      {...pos,button:2,bubbles:true,cancelable:true}))
+    const offset=(point,x,y)=>({clientX:point.clientX+x,clientY:point.clientY+y})
+    const surface=query('canvas').getBoundingClientRect()
+    const panOrigin={clientX:surface.right-95,clientY:surface.top+118}
+    const marker='分组甲.txt'
+    await waitForNodeLayout(marker)
+    const panMap=async (from,dx,dy,early)=>{
+      const before=labels.get(marker),end=offset(from,dx,dy)
+      rightEvent('pointerdown',from)
+      if(early)nativeMenu(from)
+      rightEvent('pointermove',end)
+      rightEvent('pointerup',end)
+      if(!early)nativeMenu(end)
+      await until(()=>Math.abs(labels.get(marker).clientX-before.clientX-dx)<1 &&
+        Math.abs(labels.get(marker).clientY-before.clientY-dy)<1,'right drag viewport')
+      if(query('.node-menu,.modal,.pending-line,.marquee')||!sizeIs(2))throw Error('pan changed group or opened menu')
+    }
+    await panMap(panOrigin,36,19,false)
+    await panMap(labels.get('移动位置'),-36,-19,true)
+    const here=labels.get(marker)
+    rightEvent('pointerdown',here)
+    rightEvent('pointermove',offset(here,15,0))
+    rightEvent('pointermove',here)
+    rightEvent('pointerup',here)
+    nativeMenu(here)
+    await Promise.resolve()
+    if(query('.node-menu')||!sizeIs(2))throw Error('return drag became a click')
+    rightEvent('pointerdown',here)
+    hotkey('Escape')
+    rightEvent('pointerup',here)
+    nativeMenu(here)
+    await Promise.resolve()
+    if(query('.node-menu')||!sizeIs(2))throw Error('cancelled right click opened menu')
+    rightEvent('pointerdown',here)
+    rightEvent('pointerup',offset(here,2,1))
+    nativeMenu(here)
+    await until(()=>query('.node-menu .menu-cut')&&sizeIs(2),'right click on selected node after pan')
+    hotkey('Escape')
+    await until(()=>!query('.node-menu'),'dismiss group menu')
+    rightEvent('pointerdown',here)
+    nativeMenu(here)
+    await new Promise(r=>requestAnimationFrame(r))
+    if(query('.node-menu'))throw Error('menu opened before right release')
+    rightEvent('pointerup',here)
+    await until(()=>query('.node-menu .menu-cut')&&sizeIs(2),'early menu deferred until release')
+    hotkey('Escape')
+    await until(()=>!query('.node-menu'),'dismiss deferred menu')
+    result.rightPan=true
     hotkey('Delete')
     await until(()=>query('.transfer-review .transfer-submit.danger'), 'full batch trash review')
     hotkey('Escape')

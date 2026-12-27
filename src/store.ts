@@ -137,8 +137,24 @@ export const useMind=defineStore('mind',()=>{
      }
    }
  }
+ // The first paint can precede the scan of this branch. Retry only this
+ // session's view change, keeping the original intent and the version check.
+ async function setCollapsed(n:NodeView,collapsed:boolean){
+ const ref=target(n.nodeId)
+ const apply=(expectedVersion:number)=>call('node_collapse',{...ref,expectedVersion,collapsed})
+ try{return (await apply(n.version)).node}
+ catch(e:any){
+   if(e?.code!=='STALE_VERSION'||closing||ref.sessionId!==session.value.sessionId)throw e
+   const {node}=await call('node_get',ref)
+   if(closing||ref.sessionId!==session.value.sessionId||node.nodeId!==n.nodeId||
+     node.state!=='ok'||node.indexMode==='entryOnly'||node.parentId!==n.parentId||
+     node.kind!==n.kind||node.container!==n.container)throw e
+   if(node.collapsed===collapsed)return node
+   return (await apply(node.version)).node
+ }
+ }
  async function toggle(n:NodeView){
- const {node}=await call('node_collapse',{...target(n.nodeId),expectedVersion:n.version,collapsed:!n.collapsed})
+ const node=await setCollapsed(n,!n.collapsed)
  await reload()
  return node
  }
@@ -146,7 +162,7 @@ export const useMind=defineStore('mind',()=>{
  const {ancestors}=await call('node_get',target(nodeId))
  for(const [i,a] of ancestors.entries()){
  const {node}=await call('node_get',target(a))
- if(node.collapsed)await call('node_collapse',{...target(a),expectedVersion:node.version,collapsed:false})
+ if(node.collapsed)await setCollapsed(node,false)
  const next=ancestors[i+1]??nodeId
  const list=await page(a,false,next)
  // A warning can refer to a missing item or a child of a missing folder.

@@ -159,8 +159,6 @@ async function openProject(recent?: RecentProject) {
       : await call('project_pick_open', {})
     if (project) {
       store.start(project)
-      await nextTick()
-      map.value?.fit()
     }
   } catch (error: any) {
     if (error?.code === 'ACCESS_DENIED') openError.value = error.message
@@ -519,7 +517,7 @@ function refreshKey(event: KeyboardEvent) {
   if (event.key !== 'F5' || !store.project || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return
   // Catch WebView reload even when a text editor stops bubbling key events.
   event.preventDefault()
-  if (event.repeat || event.isComposing || !canRefresh.value) return
+  if (event.repeat || event.isComposing || !canRefresh.value || document.querySelector('.layout-options')) return
   menu.value = undefined
   void sync()
 }
@@ -636,7 +634,6 @@ function queueLaunch() {
       if (r.project && !store.project) {
         store.start(r.project)
         await nextTick()
-        map.value?.fit()
       }
       if (store.session.sessionId !== r.sessionId) return
       if (modal.value || busy.value || picking.value || closing.value || navigating.value || batch.value) {
@@ -802,7 +799,7 @@ onUnmounted(() => {
             <button title="移入回收站" @click="requestTrash"><Trash2/></button>
             <button title="取消选择" @click="store.selectMany([])"><X/></button>
           </div>
-          <div v-else title="拖动空白处框选，按住空格拖动或用中键平移"><span class="live-dot"/>思维导图</div>
+          <div v-else title="左键拖动空白处框选，按住右键、中键或空格加左键拖动平移"><span class="live-dot"/>思维导图</div>
           <button v-if="!multiple" class="primary small" :disabled="map?.editing" @click="add()"><Plus/>添加子节点</button>
         </div>
         <MapCanvas ref="map" :connecting="connecting" @move="moveNode" @connect="connectSource" @menu="showMenu"/>

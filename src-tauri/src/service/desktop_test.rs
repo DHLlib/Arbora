@@ -197,6 +197,27 @@ fn offline_window() {
                 invoke.resolver.resolve(());
                 return true;
             }
+            if invoke.message.command() == "test_finish_branch_scan" {
+                // Reproduce a first-page snapshot lagging behind the scanner.
+                // Finish a real listing before the WebView gets a tree refresh.
+                let app = invoke.message.webview().app_handle().clone();
+                let service = app.state::<Service>();
+                let st = service.inner.lock().unwrap();
+                let p = st.project.as_ref().unwrap();
+                assert!(p.root.ends_with("watch-case"));
+                let id: String = p.db.query_row(
+                    "SELECT id FROM nodes WHERE name='已索引目录' AND parent_id=?",
+                    [&p.rid], |r| r.get(0),
+                ).unwrap();
+                let before = p.get(&id).unwrap();
+                p.db.execute("UPDATE nodes SET scan='unscanned' WHERE id=?", [&id]).unwrap();
+                Scan::start(p, &id).unwrap().batch(p, true, |_| Ok(())).unwrap();
+                let after = p.get(&id).unwrap();
+                assert_eq!(after["scan"], "complete");
+                assert_ne!(before["version"], after["version"]);
+                invoke.resolver.resolve(());
+                return true;
+            }
             if invoke.message.command() == "test_external_fs" {
                 let action = match invoke.message.payload() {
                     tauri::ipc::InvokeBody::Json(data) => {
@@ -318,6 +339,8 @@ fn offline_window() {
         "closedDeleteReopen",
         "retrySafety",
         "selectionTransfers",
+        "smartLayout",
+        "rightPan",
         "realNames",
         "directoryDescription",
         "searchPages",
