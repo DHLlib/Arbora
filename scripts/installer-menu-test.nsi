@@ -34,7 +34,16 @@ FunctionEnd
 Section
   !insertmacro NSIS_HOOK_PREINSTALL
   SetOutPath "$INSTDIR"
-  WriteUninstaller "$INSTDIR\remove-fixture.exe"
+  ; All runs in this isolated test use the same uninstaller. Avoid
+  ; overwriting its executable immediately after Windows ran it in place.
+  ${IfNot} ${FileExists} "$INSTDIR\remove-fixture.exe"
+    ClearErrors
+    WriteUninstaller "$INSTDIR\remove-fixture.exe"
+    ${If} ${Errors}
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+  ${EndIf}
   WriteRegStr HKCU "${UNINSTKEY}" "InstallLocation" '"$INSTDIR"'
   !insertmacro NSIS_HOOK_POSTINSTALL
 SectionEnd
